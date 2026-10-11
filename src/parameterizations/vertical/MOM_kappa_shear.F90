@@ -566,8 +566,9 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   endif
 
 
-  !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,h,u_in,v_in,use_temperature,tv,G,GV,US,CS,kappa_io, &
-  !$OMP                                     dz_massless,k0dt,p_surf,dt,tke_io,kv_io,kappa_vertex,h_vert,I_Prandtl, &
+  !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,h,u_in,v_in,T_in,S_in,use_temperature,tv,G,GV,US, &
+  !$OMP                                     CS,kappa_io,dz_massless,k0dt,p_surf,dt,tke_io,kv_io,kappa_vertex, &
+  !$OMP                                     h_vert,I_Prandtl,h_at_u,h_at_v,dz_3d,H_tiny, &
   !$OMP                                     diag_N2_init,diag_S2_init,diag_N2_mean,diag_S2_mean)
   do J=JsB,JeB
 
@@ -783,7 +784,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
 
   ! Set the diffusivities in tracer columns from the values at vertices.
 
-  !$OMP parallel do default(private) shared(G,kappa_io)
+  !$OMP parallel do default(private) shared(G,kappa_io,nz)
   do j=G%jsc,G%jec ; do i=G%isc,G%iec
     ! The turbulent length scales (and hence turbulent diffusivity) should always go to 0 at the top and bottom.
     kappa_io(i,j,1) = 0.0
