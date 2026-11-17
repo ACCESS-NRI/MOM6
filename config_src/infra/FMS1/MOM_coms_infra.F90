@@ -11,6 +11,7 @@ use mpp_mod, only : mpp_pe, mpp_root_pe, mpp_npes, mpp_set_root_pe
 use mpp_mod, only : mpp_set_current_pelist, mpp_get_current_pelist
 use mpp_mod, only : mpp_broadcast, mpp_sync, mpp_sync_self, mpp_chksum
 use mpp_mod, only : mpp_sum, mpp_max, mpp_min
+use mpp_mod, only : mpp_send, mpp_recv, EVENT_SEND
 use memutils_mod, only : print_memuse_stats
 use fms_mod, only : fms_end, fms_init
 
@@ -20,6 +21,7 @@ public :: PE_here, root_PE, num_PEs, set_rootPE, Set_PElist, Get_PElist, sync_PE
 public :: broadcast, sum_across_PEs, min_across_PEs, max_across_PEs
 public :: any_across_PEs, all_across_PEs
 public :: field_chksum, MOM_infra_init, MOM_infra_end
+public :: send_to_PE, recv_from_PE, complete_sends
 
 ! This module provides interfaces to the non-domain-oriented communication
 ! subroutines.
@@ -513,5 +515,37 @@ subroutine MOM_infra_end
   call print_memuse_stats( 'Memory HiWaterMark', always=.TRUE. )
   call fms_end()
 end subroutine MOM_infra_end
+
+!> Start a nonblocking send of an array of reals to another PE.  The array must not be modified or
+!! deallocated until complete_sends has been called with the returned request.
+subroutine send_to_PE(buffer, length, to_PE, tag, request)
+  real, dimension(*), intent(in)  :: buffer  !< The data to send, in arbitrary units [A]
+  integer,            intent(in)  :: length  !< The number of values in buffer to send
+  integer,            intent(in)  :: to_PE   !< The PE to which the data is being sent
+  integer,            intent(in)  :: tag     !< A tag used to match this message with a receive
+  integer,            intent(out) :: request !< A handle for this send, to be used with complete_sends
+
+  call mpp_send(buffer, length, to_PE, tag=tag, request=request)
+end subroutine send_to_PE
+
+!> Receive an array of reals of a known length from another PE, waiting until it has arrived.
+subroutine recv_from_PE(buffer, length, from_PE, tag)
+  real, dimension(*), intent(inout) :: buffer  !< The array into which the data is received, in
+                                               !! arbitrary units [A]
+  integer,            intent(in)    :: length  !< The number of values to receive, which must match
+                                               !! the number of values that are being sent
+  integer,            intent(in)    :: from_PE !< The PE from which the data is being sent
+  integer,            intent(in)    :: tag     !< A tag used to match this receive with a message
+
+  call mpp_recv(buffer, length, from_PE, block=.true., tag=tag)
+end subroutine recv_from_PE
+
+!> Wait until the nonblocking sends with the listed requests have completed, after which the
+!! arrays that were sent may be modified or deallocated.
+subroutine complete_sends(requests)
+  integer, dimension(:), intent(inout) :: requests !< The requests returned by send_to_PE
+
+  call mpp_sync_self(check=EVENT_SEND, request=requests)
+end subroutine complete_sends
 
 end module MOM_coms_infra
