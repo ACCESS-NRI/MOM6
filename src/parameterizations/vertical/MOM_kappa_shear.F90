@@ -485,7 +485,6 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     T0xdz, &    ! The initial temperature times dz [C H ~> degC m or degC kg m-2]
     S0xdz       ! The initial salinity times dz [S H ~> ppt m or ppt kg m-2]
   real, dimension(SZK_(GV)+1) :: &
-    kappa, &    ! The shear-driven diapycnal diffusivity at an interface [H Z T-1 ~> m2 s-1 or Pa s]
     tke, &      ! The Turbulent Kinetic Energy per unit mass at an interface [Z2 T-2 ~> m2 s-2].
     kappa_avg, & ! The time-weighted average of kappa [H Z T-1 ~> m2 s-1 or Pa s]
     tke_avg, &  ! The time-weighted average of TKE [Z2 T-2 ~> m2 s-2].
@@ -517,7 +516,17 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
                         ! or [H Z m s kg-1 T-1 ~> 1]
   real :: H_tiny        ! A sub-roundoff thickness to use in the denominator when calculating
                         ! thickness-weighted averages [H ~> m or kg m-2]
-  integer :: IsB, IeB, JsB, JeB, i, j, k, nz, nzc
+  real, allocatable, dimension(:,:) :: &
+    col_in, &   ! The packed inputs to the column solver for each vertex column, as described
+                ! in KS_solve_column [various]
+    col_out, &  ! The packed outputs from the column solver for each vertex column, as described
+                ! in KS_solve_column [various]
+    col_kf      ! The values of kf for each vertex column [nondim]
+  integer, allocatable, dimension(:,:) :: col_kc ! The values of kc for each vertex column
+  integer, dimension(SZIB_(G),SZJB_(G)) :: col_num ! The index of each vertex column in the packed
+                        ! arrays, or 0 for land points
+  integer :: ncol       ! The number of vertex columns on this PE that are not land points
+  integer :: IsB, IeB, JsB, JeB, i, j, k, nz, nzc, c
 
   ! Diagnostics that should be deleted?
   isB = G%isc-1 ; ieB = G%iecB ; jsB = G%jsc-1 ; jeB = G%jecB ; nz = GV%ke
@@ -566,10 +575,21 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   endif
 
 
-  !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,h,u_in,v_in,T_in,S_in,use_temperature,tv,G,GV,US, &
-  !$OMP                                     CS,kappa_io,dz_massless,k0dt,p_surf,dt,tke_io,kv_io,kappa_vertex, &
-  !$OMP                                     h_vert,I_Prandtl,h_at_u,h_at_v,dz_3d,H_tiny, &
-  !$OMP                                     diag_N2_init,diag_S2_init,diag_N2_mean,diag_S2_mean)
+  ! Number the vertex columns that are not land points, and allocate arrays for the packed inputs and
+  ! outputs of the column solver for these columns.
+  ncol = 0
+  do J=JsB,JeB ; do I=IsB,IeB
+    col_num(I,J) = 0
+    if ((G%mask2dCu(I,j) + G%mask2dCu(I,j+1)) + (G%mask2dCv(i,J) + G%mask2dCv(i+1,J)) > 0.0) then
+      ncol = ncol + 1 ; col_num(I,J) = ncol
+    endif
+  enddo ; enddo
+  allocate(col_in(3+6*nz,ncol), col_out(7*(nz+1),ncol), col_kc(nz+1,ncol), col_kf(nz+1,ncol))
+
+  ! Set up the inputs to the column solver in each vertex column.
+  !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,h,u_in,v_in,T_in,S_in,use_temperature,G,GV, &
+  !$OMP                                     CS,dz_massless,p_surf,h_vert,h_at_u,h_at_v,dz_3d,H_tiny, &
+  !$OMP                                     col_num,col_in,col_kc,col_kf)
   do J=JsB,JeB
 
     ! Interpolate the various quantities to the corners, using masks.
@@ -611,8 +631,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
 !---------------------------------------
 ! Work on each column.
 !---------------------------------------
-    do I=IsB,IeB ; if ((G%mask2dCu(I,j) + G%mask2dCu(I,j+1)) + &
-                       (G%mask2dCv(i,J) + G%mask2dCv(i+1,J)) > 0.0) then
+    do I=IsB,IeB ; if (col_num(I,J) > 0) then
     ! call cpu_clock_begin(Id_clock_setup)
       ! Store a transposed version of the initial arrays.
       ! Any elimination of massless layers would occur here.
@@ -695,14 +714,41 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
         endif
       endif
 
-    ! ----------------------------------------------------
-    ! Set the initial guess for kappa, here defined at interfaces.
-    ! ----------------------------------------------------
-      do K=1,nzc+1 ; kappa(K) = CS%kappa_seed ; enddo
+      ! Store the inputs to the column solver, and the information needed to use its outputs.
+      c = col_num(I,J)
+      col_in(:,c) = (/ real(nzc), f2, surface_pres, h_lay(:), dz_lay(:), u0xdz(:), v0xdz(:), T0xdz(:), S0xdz(:) /)
+      col_kc(:,c) = kc(:) ; col_kf(:,c) = kf(:)
+    endif ; enddo ! i-loop
 
-      call kappa_shear_column(kappa, tke, dt, nzc, f2, surface_pres, &
-                              h_lay, dz_lay, u0xdz, v0xdz, T0xdz, S0xdz, kappa_avg, &
-                              tke_avg, N2_init, S2_init, N2_mean, S2_mean, tv, CS, GV, US)
+    ! Store the 2-d slice of the thicknesses in a 3-d array for interpolation back to tracer points.
+    if (CS%VS_ThicknessMean) then
+      do k=1,nz ; do I=IsB,IeB
+        h_vert(I,J,k) = h_2d(I,k)
+      enddo ; enddo
+    endif
+  enddo ! end of J-loop
+
+  ! Solve for the diffusivity and TKE in each vertex column.
+  !$OMP parallel do default(shared)
+  do c=1,ncol
+    call KS_solve_column(col_in(:,c), col_out(:,c), dt, tv, GV, US, CS)
+  enddo
+
+  ! Use the outputs of the column solver in each vertex column.
+  !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,G,CS,tke_io,kv_io,kappa_vertex, &
+  !$OMP                                     col_num,col_in,col_out,col_kc,col_kf, &
+  !$OMP                                     diag_N2_init,diag_S2_init,diag_N2_mean,diag_S2_mean)
+  do J=JsB,JeB
+    do I=IsB,IeB ; if (col_num(I,J) > 0) then
+      c = col_num(I,J)
+      nzc = nint(col_in(1,c))
+      do K=1,nz+1
+        kc(K) = col_kc(K,c) ; kf(K) = col_kf(K,c)
+        kappa_avg(K) = col_out(K,c) ; tke_avg(K) = col_out(K+(nz+1),c) ; tke(K) = col_out(K+2*(nz+1),c)
+        N2_init(K) = col_out(K+3*(nz+1),c) ; S2_init(K) = col_out(K+4*(nz+1),c)
+        N2_mean(K) = col_out(K+5*(nz+1),c) ; S2_mean(K) = col_out(K+6*(nz+1),c)
+      enddo
+
     ! call cpu_clock_begin(Id_clock_setup)
     ! Extrapolate from the vertically reduced grid back to the original layers.
       if (nz == nzc) then
@@ -762,11 +808,6 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     endif ; enddo ! i-loop
 
     ! Store the 2-d slices back in the 3-d arrays for restarts or interpolation back to tracer points.
-    if (CS%VS_ThicknessMean) then
-      do k=1,nz ; do I=IsB,IeB
-        h_vert(I,J,k) = h_2d(I,k)
-      enddo ; enddo
-    endif
     if (CS%VS_viscosity_bug) then
       do K=1,nz+1 ; do I=IsB,IeB
         kappa_vertex(I,J,K) = kappa_2d(I,K)
@@ -861,6 +902,47 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
   if (CS%id_S2_mean > 0) call post_data(CS%id_S2_mean, diag_S2_mean, CS%diag)
 
 end subroutine Calc_kappa_shear_vertex
+
+!> Solve for the shear-driven diffusivity and TKE in a single vertex column whose inputs have been
+!! packed by Calc_kappa_shear_vertex, and pack the outputs.  The outputs depend only on the packed
+!! inputs.
+subroutine KS_solve_column(col_in, col_out, dt, tv, GV, US, CS)
+  type(verticalGrid_type),        intent(in)  :: GV      !< The ocean's vertical grid structure.
+  real, dimension(3+6*GV%ke),     intent(in)  :: col_in  !< The number of merged layers, the squared
+                                       !! Coriolis parameter [T-2 ~> s-2] and the surface pressure
+                                       !! [R L2 T-2 ~> Pa], followed by the thicknesses, vertical
+                                       !! extents, and thickness-weighted velocities, temperatures and
+                                       !! salinities of the layers in a column [various]
+  real, dimension(7*(GV%ke+1)),   intent(out) :: col_out !< The time-averaged diffusivity and TKE, the
+                                       !! final TKE and the initial and time-averaged N2 and S2 at the
+                                       !! interfaces [various]
+  real,                           intent(in)  :: dt      !< Time increment [T ~> s].
+  type(thermo_var_ptrs),          intent(in)  :: tv      !< A structure containing pointers to any
+                                                         !! available thermodynamic fields.
+  type(unit_scale_type),          intent(in)  :: US      !< A dimensional unit scaling type
+  type(Kappa_shear_CS),           pointer     :: CS      !< The control structure for this module
+
+  ! Local variables
+  real, dimension(SZK_(GV),6) :: lay_in ! The layer thicknesses [H ~> m or kg m-2], vertical extents
+                          ! [Z ~> m], thickness-weighted velocities [H L T-1 ~> m2 s-1 or kg m-1 s-1],
+                          ! temperatures [C H ~> degC m or degC kg m-2] and salinities [S H ~> ppt m or ppt kg m-2]
+  real, dimension(SZK_(GV)+1,7) :: int_out ! The outputs of the column solver at interfaces [various]
+  real, dimension(SZK_(GV)+1) :: kappa ! The shear-driven diapycnal diffusivity at an interface
+                          ! [H Z T-1 ~> m2 s-1 or Pa s]
+  integer :: nz   ! The number of layers
+  integer :: nzc  ! The number of layers after massless layers have been merged into others
+
+  nz = GV%ke ; nzc = nint(col_in(1))
+  lay_in(:,:) = reshape(col_in(4:), (/ nz, 6 /))
+  kappa(1:nzc+1) = CS%kappa_seed  ! Set the initial guess for kappa, here defined at interfaces.
+  int_out(:,:) = 0.0  ! The interfaces below nzc+1 are not set by kappa_shear_column or used later.
+
+  call kappa_shear_column(kappa, int_out(:,3), dt, nzc, col_in(2), col_in(3), lay_in(:,1), lay_in(:,2), &
+                          lay_in(:,3), lay_in(:,4), lay_in(:,5), lay_in(:,6), int_out(:,1), int_out(:,2), &
+                          int_out(:,4), int_out(:,5), int_out(:,6), int_out(:,7), tv, CS, GV, US)
+
+  col_out(:) = reshape(int_out, (/ 7*(nz+1) /))
+end subroutine KS_solve_column
 
 
 !> This subroutine calculates shear-driven diffusivity and TKE in a single column
