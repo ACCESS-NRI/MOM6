@@ -5,6 +5,9 @@
 !> Shear-dependent mixing following Jackson et al. 2008.
 module MOM_kappa_shear
 
+use iso_fortran_env,       only : int64
+use MOM_coms,              only : PE_here, num_PEs, Get_PElist, sum_across_PEs
+use MOM_coms,              only : send_to_PE, recv_from_PE, complete_sends
 use MOM_cpu_clock,         only : cpu_clock_id, cpu_clock_begin, cpu_clock_end
 use MOM_cpu_clock,         only : CLOCK_MODULE_DRIVER, CLOCK_MODULE, CLOCK_ROUTINE
 use MOM_diag_mediator,     only : post_data, register_diag_field, safe_alloc_ptr
@@ -119,6 +122,13 @@ type, public :: Kappa_shear_CS ; private
 !  logical :: layer_stagger = .false. ! If true, do the calculations centered at
                              !  layers, rather than the interfaces.
   logical :: debug = .false. !< If true, write verbose debugging messages.
+  logical :: load_balance = .false. !< If true, share the vertex columns between PEs to balance the
+                             !! time spent in the column solver.
+  real    :: LB_threshold = 0.05 !< The fraction by which the time that a PE would spend solving its
+                             !! own vertex columns must exceed the average across PEs before it sends
+                             !! some of its columns to other PEs [nondim]
+  real, allocatable, dimension(:) :: col_time !< The time each vertex column on this PE took to solve
+                             !! on the previous call, wherever it was solved [s]
   type(diag_ctrl), pointer :: diag => NULL() !< A structure that is used to
                              !! regulate the timing of diagnostic output.
   !>@{ Diagnostic IDs
@@ -584,7 +594,7 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
       ncol = ncol + 1 ; col_num(I,J) = ncol
     endif
   enddo ; enddo
-  allocate(col_in(3+6*nz,ncol), col_out(7*(nz+1),ncol), col_kc(nz+1,ncol), col_kf(nz+1,ncol))
+  allocate(col_in(3+6*nz,ncol), col_out(7*(nz+1)+1,ncol), col_kc(nz+1,ncol), col_kf(nz+1,ncol))
 
   ! Set up the inputs to the column solver in each vertex column.
   !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,h,u_in,v_in,T_in,S_in,use_temperature,G,GV, &
@@ -728,11 +738,16 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
     endif
   enddo ! end of J-loop
 
-  ! Solve for the diffusivity and TKE in each vertex column.
-  !$OMP parallel do default(shared)
-  do c=1,ncol
-    call KS_solve_column(col_in(:,c), col_out(:,c), dt, tv, GV, US, CS)
-  enddo
+  ! Solve for the diffusivity and TKE in each vertex column, sharing the columns between PEs if
+  ! load balancing is enabled.
+  if (CS%load_balance) then
+    call KS_solve_balanced(col_in, col_out, ncol, dt, tv, GV, US, CS)
+  else
+    !$OMP parallel do default(shared)
+    do c=1,ncol
+      call KS_solve_column(col_in(:,c), col_out(:,c), dt, tv, GV, US, CS)
+    enddo
+  endif
 
   ! Use the outputs of the column solver in each vertex column.
   !$OMP parallel do default(private) shared(jsB,jeB,isB,ieB,nz,G,CS,tke_io,kv_io,kappa_vertex, &
@@ -904,8 +919,8 @@ subroutine Calc_kappa_shear_vertex(u_in, v_in, h, T_in, S_in, tv, p_surf, kappa_
 end subroutine Calc_kappa_shear_vertex
 
 !> Solve for the shear-driven diffusivity and TKE in a single vertex column whose inputs have been
-!! packed by Calc_kappa_shear_vertex, and pack the outputs.  The outputs depend only on the packed
-!! inputs.
+!! packed by Calc_kappa_shear_vertex, and pack the outputs along with the time that this took.  The
+!! outputs depend only on the packed inputs, so they are the same on every PE.
 subroutine KS_solve_column(col_in, col_out, dt, tv, GV, US, CS)
   type(verticalGrid_type),        intent(in)  :: GV      !< The ocean's vertical grid structure.
   real, dimension(3+6*GV%ke),     intent(in)  :: col_in  !< The number of merged layers, the squared
@@ -913,9 +928,9 @@ subroutine KS_solve_column(col_in, col_out, dt, tv, GV, US, CS)
                                        !! [R L2 T-2 ~> Pa], followed by the thicknesses, vertical
                                        !! extents, and thickness-weighted velocities, temperatures and
                                        !! salinities of the layers in a column [various]
-  real, dimension(7*(GV%ke+1)),   intent(out) :: col_out !< The time-averaged diffusivity and TKE, the
+  real, dimension(7*(GV%ke+1)+1), intent(out) :: col_out !< The time-averaged diffusivity and TKE, the
                                        !! final TKE and the initial and time-averaged N2 and S2 at the
-                                       !! interfaces [various]
+                                       !! interfaces [various], followed by the time taken to find them [s]
   real,                           intent(in)  :: dt      !< Time increment [T ~> s].
   type(thermo_var_ptrs),          intent(in)  :: tv      !< A structure containing pointers to any
                                                          !! available thermodynamic fields.
@@ -929,6 +944,8 @@ subroutine KS_solve_column(col_in, col_out, dt, tv, GV, US, CS)
   real, dimension(SZK_(GV)+1,7) :: int_out ! The outputs of the column solver at interfaces [various]
   real, dimension(SZK_(GV)+1) :: kappa ! The shear-driven diapycnal diffusivity at an interface
                           ! [H Z T-1 ~> m2 s-1 or Pa s]
+  integer(kind=int64) :: t_start, t_end ! Readings of the system clock [count]
+  integer(kind=int64) :: t_rate         ! The rate of the system clock [count s-1]
   integer :: nz   ! The number of layers
   integer :: nzc  ! The number of layers after massless layers have been merged into others
 
@@ -937,12 +954,160 @@ subroutine KS_solve_column(col_in, col_out, dt, tv, GV, US, CS)
   kappa(1:nzc+1) = CS%kappa_seed  ! Set the initial guess for kappa, here defined at interfaces.
   int_out(:,:) = 0.0  ! The interfaces below nzc+1 are not set by kappa_shear_column or used later.
 
+  call system_clock(t_start, t_rate)
   call kappa_shear_column(kappa, int_out(:,3), dt, nzc, col_in(2), col_in(3), lay_in(:,1), lay_in(:,2), &
                           lay_in(:,3), lay_in(:,4), lay_in(:,5), lay_in(:,6), int_out(:,1), int_out(:,2), &
                           int_out(:,4), int_out(:,5), int_out(:,6), int_out(:,7), tv, CS, GV, US)
+  call system_clock(t_end)
 
-  col_out(:) = reshape(int_out, (/ 7*(nz+1) /))
+  col_out(:) = (/ reshape(int_out, (/ 7*(nz+1) /)), real(t_end - t_start) / real(t_rate) /)
 end subroutine KS_solve_column
+
+!> Solve for the shear-driven diffusivity and TKE in the packed vertex columns, sharing them between
+!! PEs to balance the time that each PE spends in the column solver.  The load on each PE is the time
+!! that its columns took on the previous call, and every PE finds the same transfers from these loads:
+!! each PE whose load exceeds the average by more than the fraction CS%LB_threshold sends columns to
+!! PEs whose load is below the average, where they are solved and their outputs are sent back.  Each
+!! column is solved from exactly the same inputs wherever it is solved, so the answers do not depend
+!! on the load balancing.  The PEs that send columns start all of their nonblocking sends before they
+!! wait for anything, and the PEs that receive columns send the outputs back without waiting for
+!! anything else, so the exchange cannot deadlock.
+subroutine KS_solve_balanced(col_in, col_out, ncol, dt, tv, GV, US, CS)
+  type(verticalGrid_type),             intent(in)  :: GV      !< The ocean's vertical grid structure.
+  integer,                             intent(in)  :: ncol    !< The number of vertex columns on this PE
+  real, dimension(3+6*GV%ke,ncol),     intent(in)  :: col_in  !< The packed inputs to the column solver
+                                                              !! for each column [various]
+  real, dimension(7*(GV%ke+1)+1,ncol), intent(out) :: col_out !< The packed outputs from the column
+                                                              !! solver for each column [various]
+  real,                                intent(in)  :: dt      !< Time increment [T ~> s].
+  type(thermo_var_ptrs),               intent(in)  :: tv      !< A structure containing pointers to any
+                                                              !! available thermodynamic fields.
+  type(unit_scale_type),               intent(in)  :: US      !< A dimensional unit scaling type
+  type(Kappa_shear_CS),                pointer     :: CS      !< The control structure for this module
+
+  ! Local variables
+  real, allocatable :: load(:)      ! The time that each PE took to solve its own columns on the previous
+                                    ! call, and then its excess load (positive) or spare capacity (negative) [s]
+  real, allocatable :: tr_time(:)   ! The time of the columns that may be sent in each transfer [s]
+  real, allocatable :: buf_in(:,:)  ! The packed inputs of the columns sent to or from this PE [various]
+  real, allocatable :: buf_out(:,:) ! The packed outputs of the columns sent to or from this PE [various]
+  real :: mean_load   ! The average load across PEs [s]
+  real :: quota       ! The remaining time of the columns that may be added to a transfer [s]
+  integer, allocatable :: pelist(:) ! The list of PEs
+  integer, allocatable :: tr_from(:), tr_to(:) ! The indices in pelist of the PEs that send and
+                                    ! receive each transfer
+  integer, allocatable :: tr_cnt(:) ! The number of columns in each transfer
+  integer, allocatable :: dest(:)   ! The transfer in which each column is sent, or 0 to solve it here
+  integer, allocatable :: req(:)    ! The requests for the nonblocking sends
+  integer, parameter :: tag_in = 23572, tag_out = 23573 ! Tags that identify the messages with the
+                                    ! inputs and outputs of the columns
+  integer :: n_in, n_out ! The sizes of the packed inputs and outputs of a column
+  integer :: npes   ! The number of PEs
+  integer :: me     ! The index of this PE in pelist
+  integer :: n_tr   ! The number of transfers
+  integer :: nreq   ! The number of nonblocking sends that have been started
+  integer :: nbuf   ! The number of columns that this PE sends or receives
+  integer :: p, q   ! The indices in pelist of a PE with an excess load and a PE with spare capacity
+  integer :: t, c, m, n ! The indices of a transfer, a column, a column in the buffers and a PE
+
+  n_in = size(col_in, 1) ; n_out = size(col_out, 1)
+  npes = num_PEs()
+  allocate(pelist(npes), load(npes), tr_from(npes), tr_to(npes), tr_time(npes), tr_cnt(npes), req(npes))
+  call Get_PElist(pelist)
+  me = 0 ; do n=1,npes ; if (pelist(n) == PE_here()) me = n ; enddo
+  if (.not.allocated(CS%col_time)) allocate(CS%col_time(ncol), source=0.0)
+
+  ! Find the load on each PE.  Each sum has only one nonzero contribution, so it is exact.
+  load(:) = 0.0
+  do c=1,ncol ; load(me) = load(me) + CS%col_time(c) ; enddo
+  call sum_across_PEs(load, npes)
+
+  ! Find the transfers from the PEs whose load exceeds the mean by more than the threshold to the PEs
+  ! whose load is below the mean, matching them in order.  Every PE finds the same transfers.
+  mean_load = 0.0
+  do n=1,npes ; mean_load = mean_load + load(n) ; enddo
+  mean_load = mean_load / real(npes)
+  do n=1,npes
+    if ((load(n) < mean_load) .or. (load(n) > (1.0 + CS%LB_threshold) * mean_load)) then
+      load(n) = load(n) - mean_load
+    else
+      load(n) = 0.0
+    endif
+  enddo
+  n_tr = 0 ; p = 1 ; q = 1
+  do
+    do while (p <= npes) ; if (load(p) > 0.0) exit ; p = p + 1 ; enddo
+    do while (q <= npes) ; if (load(q) < 0.0) exit ; q = q + 1 ; enddo
+    if ((p > npes) .or. (q > npes)) exit
+    n_tr = n_tr + 1
+    tr_from(n_tr) = p ; tr_to(n_tr) = q ; tr_time(n_tr) = min(load(p), -load(q))
+    load(p) = load(p) - tr_time(n_tr) ; load(q) = load(q) + tr_time(n_tr)
+  enddo
+
+  ! Choose the columns that this PE sends in each of its transfers, taking them in order as long as
+  ! they fit in the remaining time of the transfer, and tell the receiving PEs how many to expect.
+  allocate(dest(ncol), source=0)
+  tr_cnt(:) = 0
+  do t=1,n_tr ; if (tr_from(t) == me) then
+    quota = tr_time(t)
+    do c=1,ncol
+      if ((dest(c) == 0) .and. (CS%col_time(c) > 0.0) .and. (CS%col_time(c) <= quota)) then
+        dest(c) = t ; tr_cnt(t) = tr_cnt(t) + 1 ; quota = quota - CS%col_time(c)
+      endif
+    enddo
+  endif ; enddo
+  if (n_tr > 0) call sum_across_PEs(tr_cnt, n_tr)
+
+  ! Allocate buffers for the columns that this PE sends or receives.  No PE does both, because no
+  ! PE has both an excess load and spare capacity.
+  nbuf = 0
+  do t=1,n_tr ; if ((tr_from(t) == me) .or. (tr_to(t) == me)) nbuf = nbuf + tr_cnt(t) ; enddo
+  allocate(buf_in(n_in,nbuf), buf_out(n_out,nbuf))
+
+  ! Start sending the inputs of the columns in each transfer from this PE.  The first element of a
+  ! contiguous block of the buffer is passed, so that no temporary copy is made for the nonblocking send.
+  nreq = 0 ; m = 0
+  do t=1,n_tr ; if ((tr_from(t) == me) .and. (tr_cnt(t) > 0)) then
+    do c=1,ncol ; if (dest(c) == t) then
+      m = m + 1 ; buf_in(:,m) = col_in(:,c)
+    endif ; enddo
+    nreq = nreq + 1
+    call send_to_PE(buf_in(1,m+1-tr_cnt(t)), n_in*tr_cnt(t), pelist(tr_to(t)), tag_in, req(nreq))
+  endif ; enddo
+
+  ! Receive the inputs of the columns in each transfer to this PE, solve them, and start sending
+  ! back their outputs.
+  m = 0
+  do t=1,n_tr ; if ((tr_to(t) == me) .and. (tr_cnt(t) > 0)) then
+    call recv_from_PE(buf_in(1,m+1), n_in*tr_cnt(t), pelist(tr_from(t)), tag_in)
+    !$OMP parallel do default(shared)
+    do n=m+1,m+tr_cnt(t)
+      call KS_solve_column(buf_in(:,n), buf_out(:,n), dt, tv, GV, US, CS)
+    enddo
+    nreq = nreq + 1
+    call send_to_PE(buf_out(1,m+1), n_out*tr_cnt(t), pelist(tr_from(t)), tag_out, req(nreq))
+    m = m + tr_cnt(t)
+  endif ; enddo
+
+  ! Solve the columns that are kept on this PE.
+  !$OMP parallel do default(shared)
+  do c=1,ncol
+    if (dest(c) == 0) call KS_solve_column(col_in(:,c), col_out(:,c), dt, tv, GV, US, CS)
+  enddo
+
+  ! Receive the outputs of the columns that were sent from this PE.
+  m = 0
+  do t=1,n_tr ; if ((tr_from(t) == me) .and. (tr_cnt(t) > 0)) then
+    call recv_from_PE(buf_out(1,m+1), n_out*tr_cnt(t), pelist(tr_to(t)), tag_out)
+    do c=1,ncol ; if (dest(c) == t) then
+      m = m + 1 ; col_out(:,c) = buf_out(:,m)
+    endif ; enddo
+  endif ; enddo
+  call complete_sends(req(1:nreq))
+
+  ! Store the time that each column took, to find the loads on the next call.
+  CS%col_time(:) = col_out(n_out,:)
+end subroutine KS_solve_balanced
 
 
 !> This subroutine calculates shear-driven diffusivity and TKE in a single column
@@ -2246,6 +2411,17 @@ function kappa_shear_init(Time, G, GV, US, param_file, diag, CS)
                    "diffusivities on the edge of shear regions are sensitive to the choice.",&
                    units="m2 s-1", default=0.0, scale=GV%m2_s_to_HZ_T, do_not_log=just_read)
   endif
+  call get_param(param_file, mdl, "KAPPA_SHEAR_LOAD_BALANCE", CS%load_balance, &
+                 "If true and VERTEX_SHEAR is true, share the vertex columns between PEs to balance "//&
+                 "the time spent solving for the shear-driven mixing, using the time that each "//&
+                 "column took on the previous call.  This does not change answers.", &
+                 default=.false., do_not_log=just_read.or.(.not.CS%KS_at_vertex))
+  call get_param(param_file, mdl, "KAPPA_SHEAR_LB_THRESHOLD", CS%LB_threshold, &
+                 "The fraction by which the time that a PE would spend solving its own vertex "//&
+                 "columns must exceed the average across PEs before it sends some of its columns "//&
+                 "to PEs with less than the average, if KAPPA_SHEAR_LOAD_BALANCE is true.", &
+                 units="nondim", default=0.05, &
+                 do_not_log=just_read.or.(.not.CS%KS_at_vertex).or.(.not.CS%load_balance))
   call get_param(param_file, mdl, "RINO_CRIT", CS%RiNo_crit, &
                  "The critical Richardson number for shear mixing.", &
                  units="nondim", default=0.25, do_not_log=just_read)
