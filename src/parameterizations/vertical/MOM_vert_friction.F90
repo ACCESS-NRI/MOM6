@@ -114,6 +114,17 @@ type, public :: vertvisc_CS ; private
                            !! ice shelves [H T-1 ~> m s-1 or Pa s m-1]. Retained to determine stress under shelves.
   real, pointer, dimension(:,:) :: a1_shelf_v => NULL() !< The v-momentum coupling coefficient under
                            !! ice shelves [H T-1 ~> m s-1 or Pa s m-1]. Retained to determine stress under shelves.
+  real, allocatable, dimension(:,:) :: a1_ice_u !< The u-momentum coupling coefficient between the
+                           !! ocean and sea ice [H T-1 ~> m s-1 or Pa s m-1]
+  real, allocatable, dimension(:,:) :: a1_ice_v !< The v-momentum coupling coefficient between the
+                           !! ocean and sea ice [H T-1 ~> m s-1 or Pa s m-1]
+  real, allocatable, dimension(:,:) :: u_ice_u  !< The sea-ice velocity in the i-direction
+                           !! interpolated to u-points [L T-1 ~> m s-1]
+  real, allocatable, dimension(:,:) :: v_ice_v  !< The sea-ice velocity in the j-direction
+                           !! interpolated to v-points [L T-1 ~> m s-1]
+  logical :: ice_drag_implicit !< If true, the ice-ocean stress is calculated in MOM6 from the
+                           !! sea-ice velocity and drag coefficient provided by the coupler, with the
+                           !! dependence on the ocean surface velocity treated implicitly.
 
   logical :: split          !< If true, use the split time stepping scheme.
   logical :: bottomdraglaw  !< If true, the  bottom stress is calculated with a
@@ -183,6 +194,7 @@ type, public :: vertvisc_CS ; private
   integer :: id_uStk0 = -1, id_vStk0 = -1
   integer :: id_uInc_h= -1, id_vInc_h= -1
   integer :: id_taux_bot = -1, id_tauy_bot = -1
+  integer :: id_taux_ice = -1, id_tauy_ice = -1
   integer :: id_Kv_slow = -1, id_Kv_u = -1, id_Kv_v = -1
   integer :: id_Kv_gl90_u = -1, id_Kv_gl90_v = -1
   ! integer :: id_hf_du_dt_visc    = -1, id_hf_dv_dt_visc    = -1
@@ -606,6 +618,9 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
   real :: hfr              ! Temporary ratio of thicknesses used with direct_stress [nondim]
   real :: stress_mask      ! The mask that is applied to the surface wind stress [nondim]
   real :: surface_stress(SZIB_(G), SZJB_(G))
+  real, allocatable, dimension(:,:) :: taux_ice ! Zonal stress from sea ice on the ocean [R L Z T-2 ~> Pa]
+  real, allocatable, dimension(:,:) :: tauy_ice ! Meridional stress from sea ice on the ocean [R L Z T-2 ~> Pa]
+  logical :: do_ice_drag ! If true, apply the implicit ice-ocean drag in this call.
     ! The same as stress, unless the wind stress is applied as a body force
     ! [H L T-1 ~> m2 s-1 or kg m-1 s-1].
   real, allocatable, dimension(:,:,:) :: KE_term ! A term in the kinetic energy budget
@@ -641,6 +656,8 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
     I_Hmix = 1.0 / Hmix
   endif
   dt_Rho0 = dt / GV%H_to_RZ
+  do_ice_drag = .false.
+  if (CS%ice_drag_implicit) do_ice_drag = allocated(CS%a1_ice_u)
   h_neglect = GV%H_subroundoff
   Idt = 1.0 / dt
 
@@ -716,6 +733,12 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
       stress_mask = G%OBCmaskCu(I,j) ; if (CS%OBC_stress_bug) stress_mask = G%mask2dCu(I,j)
       surface_stress(I,j) = dt_Rho0 * (stress_mask*forces%taux(I,j))
     enddo ; enddo
+    if (do_ice_drag) then
+      ! The ice-ocean stress is a1_ice_u * (u_ice - u(1)); the u(1) part is in CS%a_u(I,j,1).
+      do j=G%jsc,G%jec ; do I=Isq,Ieq
+        surface_stress(I,j) = surface_stress(I,j) + (dt * CS%a1_ice_u(I,j)) * CS%u_ice_u(I,j)
+      enddo ; enddo
+    endif
   endif
 
   ! perform forward elimination on the tridiagonal system
@@ -852,6 +875,13 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
     enddo ; enddo ; enddo
   endif
 
+  if (do_ice_drag .and. (CS%id_taux_ice > 0)) then
+    allocate(taux_ice(G%IsdB:G%IedB,G%jsd:G%jed), source=0.0)
+    do j=G%jsc,G%jec ; do I=Isq,Ieq
+      taux_ice(I,j) = GV%H_to_RZ * CS%a1_ice_u(I,j) * (CS%u_ice_u(I,j) - u(I,j,1))
+    enddo ; enddo
+  endif
+
   if (allocated(visc%taux_shelf)) then
     do j=G%jsc,G%jec ; do I=Isq,Ieq
       visc%taux_shelf(I,j) = -GV%H_to_RZ * CS%a1_shelf_u(I,j) * u(I,j,1) ! - u_shelf?
@@ -940,6 +970,12 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
       stress_mask = G%OBCmaskCv(i,J) ; if (CS%OBC_stress_bug) stress_mask = G%mask2dCv(i,J)
       surface_stress(i,J) = dt_Rho0 * (stress_mask * forces%tauy(i,J))
     enddo ; enddo
+    if (do_ice_drag) then
+      ! The ice-ocean stress is a1_ice_v * (v_ice - v(1)); the v(1) part is in CS%a_v(i,J,1).
+      do J=Jsq,Jeq ; do i=G%isc,G%iec
+        surface_stress(i,J) = surface_stress(i,J) + (dt * CS%a1_ice_v(i,J)) * CS%v_ice_v(i,J)
+      enddo ; enddo
+    endif
   endif
 
   do J=Jsq,Jeq ; do i=is,ie ; if (G%mask2dCv(i,J) > 0.) then
@@ -1048,6 +1084,13 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
     enddo ; enddo ; enddo
   endif
 
+  if (do_ice_drag .and. (CS%id_tauy_ice > 0)) then
+    allocate(tauy_ice(G%isd:G%ied,G%JsdB:G%JedB), source=0.0)
+    do J=Jsq,Jeq ; do i=G%isc,G%iec
+      tauy_ice(i,J) = GV%H_to_RZ * CS%a1_ice_v(i,J) * (CS%v_ice_v(i,J) - v(i,J,1))
+    enddo ; enddo
+  endif
+
   if (allocated(visc%tauy_shelf)) then
     do J=Jsq,Jeq ; do i=is,ie
       visc%tauy_shelf(i,J) = -GV%H_to_RZ * CS%a1_shelf_v(i,J) * v(i,J,1) ! - v_shelf?
@@ -1129,6 +1172,8 @@ subroutine vertvisc(u, v, h, forces, visc, dt, OBC, ADp, CDp, G, GV, US, CS, &
       call post_data(CS%id_dv_dt_visc_gl90, ADp%dv_dt_visc_gl90, CS%diag)
     if (present(taux_bot) .and. (CS%id_taux_bot > 0)) &
       call post_data(CS%id_taux_bot, taux_bot, CS%diag)
+    if (allocated(taux_ice)) call post_data(CS%id_taux_ice, taux_ice, CS%diag)
+    if (allocated(tauy_ice)) call post_data(CS%id_tauy_ice, tauy_ice, CS%diag)
     if (present(tauy_bot) .and. (CS%id_tauy_bot > 0)) &
       call post_data(CS%id_tauy_bot, tauy_bot, CS%diag)
     if (CS%id_du_dt_str > 0) &
@@ -1349,6 +1394,12 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
     Ustar_2d    ! The wind friction velocity, calculated using the Boussinesq reference density or
                 ! the time-evolving surface density in non-Boussinesq mode [Z T-1 ~> m s-1]
   real, allocatable, dimension(:,:) :: hML_u ! Diagnostic of the mixed layer depth at u points [Z ~> m].
+  real :: du_ice  ! The ice-ocean velocity difference in the i-direction [L T-1 ~> m s-1]
+  real :: dv_ice  ! The ice-ocean velocity difference in the j-direction [L T-1 ~> m s-1]
+  real :: cdn_ice ! The ice-ocean drag coefficient times the ice fraction at a velocity point [nondim]
+  real :: Rho0_to_H_L ! A conversion factor from a velocity times a reference density to a
+                      ! coupling coefficient [H L-1 ~> nondim or kg m-3]
+  logical :: do_ice_drag ! If true, calculate the implicit ice-ocean drag coupling coefficients.
   real, allocatable, dimension(:,:) :: hML_v ! Diagnostic of the mixed layer depth at v points [Z ~> m].
   real, allocatable, dimension(:,:,:) :: Kv_u ! Total vertical viscosity at u-points in
                                               ! thickness-based units [H2 T-1 ~> m2 s-1 or kg2 m-4 s-1].
@@ -1414,6 +1465,19 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
   endif
 
   call find_ustar(forces, tv, Ustar_2d, G, GV, US, halo=1)
+
+  do_ice_drag = .false.
+  if (CS%ice_drag_implicit) then
+    if (associated(forces%ice_u_h) .and. associated(forces%ice_v_h) .and. &
+        associated(forces%ice_cdn_h)) do_ice_drag = .true.
+  endif
+  if (do_ice_drag .and. .not.allocated(CS%a1_ice_u)) then
+    allocate(CS%a1_ice_u(G%IsdB:G%IedB,G%jsd:G%jed), source=0.0)
+    allocate(CS%u_ice_u(G%IsdB:G%IedB,G%jsd:G%jed), source=0.0)
+    allocate(CS%a1_ice_v(G%isd:G%ied,G%JsdB:G%JedB), source=0.0)
+    allocate(CS%v_ice_v(G%isd:G%ied,G%JsdB:G%JedB), source=0.0)
+  endif
+  Rho0_to_H_L = GV%Rho0 * GV%RZ_to_H * US%L_to_Z
 
   ! First do u-points
 
@@ -1702,6 +1766,18 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
       do k=1,nz
         CS%h_u(I,j,k) = hvel(k) + h_neglect
       enddo
+    endif
+
+    ! Add the ice-ocean drag at the surface, using the ice-ocean velocity difference at the start of
+    ! the timestep for the drag magnitude, so that the stress is linear in the new ocean velocity.
+    if (do_ice_drag) then
+      cdn_ice = 0.5 * (forces%ice_cdn_h(i,j) + forces%ice_cdn_h(i+1,j))
+      CS%u_ice_u(I,j) = 0.5 * (forces%ice_u_h(i,j) + forces%ice_u_h(i+1,j))
+      du_ice = CS%u_ice_u(I,j) - u(I,j,1)
+      dv_ice = 0.5 * (forces%ice_v_h(i,j) + forces%ice_v_h(i+1,j)) - &
+               0.25 * ((v(i,J,1) + v(i+1,J-1,1)) + (v(i+1,J,1) + v(i,J-1,1)))
+      CS%a1_ice_u(I,j) = Rho0_to_H_L * cdn_ice * sqrt(du_ice**2 + dv_ice**2)
+      CS%a_u(I,j,1) = CS%a_u(I,j,1) + CS%a1_ice_u(I,j)
     endif
 
     ! Diagnose total Kv at u-points
@@ -2000,6 +2076,18 @@ subroutine vertvisc_coef(u, v, h, dz, forces, visc, tv, dt, G, GV, US, CS, OBC, 
       do k=1,nz
         CS%h_v(i,J,k) = hvel(k) + h_neglect
       enddo
+    endif
+
+    ! Add the ice-ocean drag at the surface, using the ice-ocean velocity difference at the start of
+    ! the timestep for the drag magnitude, so that the stress is linear in the new ocean velocity.
+    if (do_ice_drag) then
+      cdn_ice = 0.5 * (forces%ice_cdn_h(i,j) + forces%ice_cdn_h(i,j+1))
+      CS%v_ice_v(i,J) = 0.5 * (forces%ice_v_h(i,j) + forces%ice_v_h(i,j+1))
+      dv_ice = CS%v_ice_v(i,J) - v(i,J,1)
+      du_ice = 0.5 * (forces%ice_u_h(i,j) + forces%ice_u_h(i,j+1)) - &
+               0.25 * ((u(I,j,1) + u(I-1,j+1,1)) + (u(I-1,j,1) + u(I,j+1,1)))
+      CS%a1_ice_v(i,J) = Rho0_to_H_L * cdn_ice * sqrt(du_ice**2 + dv_ice**2)
+      CS%a_v(i,J,1) = CS%a_v(i,J,1) + CS%a1_ice_v(i,J)
     endif
 
     ! Diagnose total Kv at v-points
@@ -2813,6 +2901,14 @@ subroutine vertvisc_init(MIS, Time, G, GV, US, param_file, diag, ADp, dirs, &
                  "(like in HYCOM), and an added mixed layer viscosity or a physically based "//&
                  "boundary layer turbulence parameterization is not needed for stability.", &
                  default=.false.)
+  call get_param(param_file, mdl, "ICE_OCEAN_DRAG_IMPLICIT", CS%ice_drag_implicit, &
+                 "If true, and the sea-ice velocity and ice-ocean drag coefficient are provided by "//&
+                 "the coupler, calculate the ice-ocean stress as an implicit drag on the surface "//&
+                 "velocity, with the drag magnitude from the velocity difference at the start of "//&
+                 "the timestep. The coupler should then not include the ice-ocean stress in the "//&
+                 "surface stress it provides.", default=.false.)
+  if (CS%ice_drag_implicit .and. CS%direct_stress) call MOM_error(FATAL, &
+      "MOM_vert_friction.F90, vertvisc_init: ICE_OCEAN_DRAG_IMPLICIT is not supported with DIRECT_STRESS.")
   call get_param(param_file, mdl, "OBC_NUMBER_OF_SEGMENTS", number_of_OBC_segments, &
                  default=0, do_not_log=.true.)
   call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
@@ -3160,6 +3256,14 @@ subroutine vertvisc_init(MIS, Time, G, GV, US, param_file, diag, ADp, dirs, &
   CS%id_tauy_bot = register_diag_field('ocean_model', 'tauy_bot', diag%axesCv1, &
       Time, 'Meridional Bottom Stress from Ocean to Earth', &
       'Pa', conversion=US%RZ_to_kg_m2*US%L_T2_to_m_s2)
+  if (CS%ice_drag_implicit) then
+    CS%id_taux_ice = register_diag_field('ocean_model', 'taux_ice', diag%axesCu1, &
+        Time, 'Zonal Stress from Sea Ice on the Ocean, from the implicit ice-ocean drag', &
+        'Pa', conversion=US%RZ_to_kg_m2*US%L_T2_to_m_s2)
+    CS%id_tauy_ice = register_diag_field('ocean_model', 'tauy_ice', diag%axesCv1, &
+        Time, 'Meridional Stress from Sea Ice on the Ocean, from the implicit ice-ocean drag', &
+        'Pa', conversion=US%RZ_to_kg_m2*US%L_T2_to_m_s2)
+  endif
 
   !CS%id_hf_du_dt_visc = register_diag_field('ocean_model', 'hf_du_dt_visc', diag%axesCuL, Time, &
   !    'Fractional Thickness-weighted Zonal Acceleration from Vertical Viscosity', &
@@ -3299,6 +3403,7 @@ subroutine vertvisc_end(CS)
   DEALLOC_(CS%a_v) ; DEALLOC_(CS%h_v)
   if (associated(CS%a1_shelf_u)) deallocate(CS%a1_shelf_u)
   if (associated(CS%a1_shelf_v)) deallocate(CS%a1_shelf_v)
+  if (allocated(CS%a1_ice_u)) deallocate(CS%a1_ice_u, CS%u_ice_u, CS%a1_ice_v, CS%v_ice_v)
   if (allocated(CS%kappa_gl90_2d)) deallocate(CS%kappa_gl90_2d)
 end subroutine vertvisc_end
 

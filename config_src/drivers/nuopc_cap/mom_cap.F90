@@ -905,6 +905,11 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
     call fld_list_add(fldsToOcn_num, fldsToOcn, "Forr_rofi_glc"  , "will provide") !-> frozen glc runoff
   endif
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Si_ifrac"       , "will provide") !-> ice fraction
+  ! Sea-ice velocity and ice-ocean drag coefficient, used only if ICE_OCEAN_DRAG_IMPLICIT is true.
+  ! These are removed in MOM_RealizeFields if the mediator does not connect them.
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "Si_u"           , "will provide") !-> ice zonal velocity
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "Si_v"           , "will provide") !-> ice meridional velocity
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "Si_cdn_ocn"     , "will provide") !-> ice-ocean drag coefficient
   call fld_list_add(fldsToOcn_num, fldsToOcn, "So_duu10n"      , "will provide") !-> wind^2 at 10m
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Fioi_meltw"     , "will provide")
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Fioi_melth"     , "will provide")

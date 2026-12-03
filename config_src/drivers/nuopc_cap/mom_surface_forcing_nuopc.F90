@@ -204,6 +204,12 @@ type, public :: ice_ocean_boundary_type
   real, pointer, dimension(:,:) :: p                 =>NULL() !< pressure of overlying ice and atmosphere
                                                               !< on ocean surface [Pa]
   real, pointer, dimension(:,:) :: ice_fraction      =>NULL() !< fractional ice area [1]
+  real, pointer, dimension(:,:) :: ice_u             =>NULL() !< i-direction sea-ice velocity at tracer
+                                                              !! points, only associated if provided [m s-1]
+  real, pointer, dimension(:,:) :: ice_v             =>NULL() !< j-direction sea-ice velocity at tracer
+                                                              !! points, only associated if provided [m s-1]
+  real, pointer, dimension(:,:) :: ice_cdn           =>NULL() !< Ice-ocean neutral drag coefficient per unit
+                                                              !! ice area, only associated if provided [nondim]
   real, pointer, dimension(:,:) :: u10_sqr           =>NULL() !< wind speed squared at 10m [m2 s-2]
   real, pointer, dimension(:,:) :: nhx_dep           =>NULL() !< Nitrogen deposition [kg m-2 s-1]
   real, pointer, dimension(:,:) :: noy_dep           =>NULL() !< Nitrogen deposition [kg m-2 s-1]
@@ -911,6 +917,24 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
     endif
 
   enddo ; enddo
+
+  ! Sea-ice velocity and ice-ocean drag coefficient, used for implicit ice-ocean drag
+  if (associated(IOB%ice_u) .and. associated(IOB%ice_v)) then
+    if (.not.associated(forces%ice_u_h)) allocate(forces%ice_u_h(isd:ied,jsd:jed), source=0.0)
+    if (.not.associated(forces%ice_v_h)) allocate(forces%ice_v_h(isd:ied,jsd:jed), source=0.0)
+    do j=js,je ; do i=is,ie
+      forces%ice_u_h(i,j) = G%mask2dT(i,j) * US%m_s_to_L_T * IOB%ice_u(i-i0,j-j0)
+      forces%ice_v_h(i,j) = G%mask2dT(i,j) * US%m_s_to_L_T * IOB%ice_v(i-i0,j-j0)
+    enddo ; enddo
+    call pass_vector(forces%ice_u_h, forces%ice_v_h, G%Domain, To_All+Omit_Corners, stagger=AGRID, halo=1)
+  endif
+  if (associated(IOB%ice_cdn) .and. associated(IOB%ice_fraction)) then
+    if (.not.associated(forces%ice_cdn_h)) allocate(forces%ice_cdn_h(isd:ied,jsd:jed), source=0.0)
+    do j=js,je ; do i=is,ie
+      forces%ice_cdn_h(i,j) = G%mask2dT(i,j) * IOB%ice_fraction(i-i0,j-j0) * IOB%ice_cdn(i-i0,j-j0)
+    enddo ; enddo
+    call pass_var(forces%ice_cdn_h, G%Domain, To_All+Omit_Corners, halo=1)
+  endif
 
   ! surface momentum stress related fields as function of staggering
   if (wind_stagger == BGRID_NE) then

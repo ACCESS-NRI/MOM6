@@ -318,6 +318,12 @@ type, public :: mech_forcing
     area_berg  => NULL(), &    !< fractional area of ocean surface covered by icebergs [nondim]
     mass_berg  => NULL()       !< mass of icebergs per unit ocean area [R Z ~> kg m-2]
 
+  ! sea-ice drag related inputs, only associated if the sea-ice velocity is provided by a coupler
+  real, pointer, dimension(:,:) :: &
+    ice_u_h   => NULL(), &  !< Sea-ice velocity in the i-direction at tracer points [L T-1 ~> m s-1]
+    ice_v_h   => NULL(), &  !< Sea-ice velocity in the j-direction at tracer points [L T-1 ~> m s-1]
+    ice_cdn_h => NULL()     !< Ice-ocean drag coefficient times the ice fraction at tracer points [nondim]
+
   ! land ice-shelf related inputs
   real, pointer, dimension(:,:) :: frac_shelf_u  => NULL() !< Fractional ice shelf coverage of u-cells,
                 !! nondimensional from 0 to 1 [nondim]. This is only associated if ice shelves are enabled,
@@ -4248,6 +4254,9 @@ subroutine deallocate_mech_forcing(forces)
   if (associated(forces%frac_shelf_v))   deallocate(forces%frac_shelf_v)
   if (associated(forces%area_berg))      deallocate(forces%area_berg)
   if (associated(forces%mass_berg))      deallocate(forces%mass_berg)
+  if (associated(forces%ice_u_h))        deallocate(forces%ice_u_h)
+  if (associated(forces%ice_v_h))        deallocate(forces%ice_v_h)
+  if (associated(forces%ice_cdn_h))      deallocate(forces%ice_cdn_h)
 
 end subroutine deallocate_mech_forcing
 
@@ -4453,6 +4462,16 @@ subroutine rotate_mech_forcing(forces_in, turns, forces)
   if (do_iceberg) then
     call rotate_array(forces_in%area_berg, turns, forces%area_berg)
     call rotate_array(forces_in%mass_berg, turns, forces%mass_berg)
+  endif
+
+  if (associated(forces_in%ice_u_h) .and. associated(forces_in%ice_v_h)) then
+    if (.not.associated(forces%ice_u_h)) allocate(forces%ice_u_h, mold=forces%ustar)
+    if (.not.associated(forces%ice_v_h)) allocate(forces%ice_v_h, mold=forces%ustar)
+    call rotate_vector(forces_in%ice_u_h, forces_in%ice_v_h, turns, forces%ice_u_h, forces%ice_v_h)
+  endif
+  if (associated(forces_in%ice_cdn_h)) then
+    if (.not.associated(forces%ice_cdn_h)) allocate(forces%ice_cdn_h, mold=forces%ustar)
+    call rotate_array(forces_in%ice_cdn_h, turns, forces%ice_cdn_h)
   endif
 
   ! Copy fields

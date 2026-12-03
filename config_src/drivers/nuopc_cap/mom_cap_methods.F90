@@ -105,6 +105,9 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   character(len=128)              :: fldname
   real(ESMF_KIND_R8), allocatable :: taux(:,:)
   real(ESMF_KIND_R8), allocatable :: tauy(:,:)
+  real(ESMF_KIND_R8), allocatable :: uice(:,:) ! Sea-ice zonal velocity [m s-1]
+  real(ESMF_KIND_R8), allocatable :: vice(:,:) ! Sea-ice meridional velocity [m s-1]
+  logical                         :: found_u, found_v ! True if optional import fields are present
   real(ESMF_KIND_R8), allocatable :: stkx(:,:,:)
   real(ESMF_KIND_R8), allocatable :: stky(:,:,:)
   character(len=*)  , parameter   :: subname = '(mom_import)'
@@ -534,6 +537,45 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   call state_getimport(importState, 'Si_ifrac', isc, iec, jsc, jec, &
        ice_ocean_boundary%ice_fraction, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
+
+  !----
+  ! sea-ice velocity and ice-ocean drag coefficient (optional)
+  !----
+  allocate (uice(isc:iec,jsc:jec), vice(isc:iec,jsc:jec))
+  uice(:,:) = 0._ESMF_KIND_R8 ; vice(:,:) = 0._ESMF_KIND_R8
+  call state_getimport(importState, 'Si_u', isc, iec, jsc, jec, uice, found=found_u, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call state_getimport(importState, 'Si_v', isc, iec, jsc, jec, vice, found=found_v, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (found_u .and. found_v) then
+    if (.not. associated(ice_ocean_boundary%ice_u)) &
+      allocate(ice_ocean_boundary%ice_u(isc:iec,jsc:jec), ice_ocean_boundary%ice_v(isc:iec,jsc:jec))
+    ! rotate the ice velocity from true zonal/meridional to local coordinates
+    do j = jsc, jec
+      jg = j + ocean_grid%jsc - jsc
+      do i = isc, iec
+        ig = i + ocean_grid%isc - isc
+        ice_ocean_boundary%ice_u(i,j) = ocean_grid%cos_rot(ig,jg)*uice(i,j) &
+             - ocean_grid%sin_rot(ig,jg)*vice(i,j)
+        ice_ocean_boundary%ice_v(i,j) = ocean_grid%cos_rot(ig,jg)*vice(i,j) &
+             + ocean_grid%sin_rot(ig,jg)*uice(i,j)
+      enddo
+    enddo
+  endif
+  deallocate(uice, vice)
+
+  if (.not. associated(ice_ocean_boundary%ice_cdn)) then
+    allocate(ice_ocean_boundary%ice_cdn(isc:iec,jsc:jec))
+    ice_ocean_boundary%ice_cdn(:,:) = 0._ESMF_KIND_R8
+    call state_getimport(importState, 'Si_cdn_ocn', isc, iec, jsc, jec, &
+         ice_ocean_boundary%ice_cdn, found=found_u, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    if (.not. found_u) deallocate(ice_ocean_boundary%ice_cdn)
+  else
+    call state_getimport(importState, 'Si_cdn_ocn', isc, iec, jsc, jec, &
+         ice_ocean_boundary%ice_cdn, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  endif
 
   !----
   ! 10m wind squared
