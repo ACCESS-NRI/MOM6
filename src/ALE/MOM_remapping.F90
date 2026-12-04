@@ -917,7 +917,11 @@ subroutine remap_src_to_sub_grid_om4(n0, h0, u0, ppoly0_E, ppoly0_coefs, n1, h_s
     if (h0_eff(i0)>0.) then
       xb = dh0_eff / h0_eff(i0) ! This expression yields xa <= xb <= 1.0
       xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
-      u_sub(i_sub) = average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, xa, xb)
+      if (method == INTEGRATION_PPM) then
+        u_sub(i_sub) = average_value_PPM(u0(i0), ppoly0_E(i0,1), ppoly0_E(i0,2), xa, xb)
+      else
+        u_sub(i_sub) = average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, xa, xb)
+      endif
     else ! Vanished cell
       xb = 1.
       u_sub(i_sub) = u0(i0)
@@ -1031,7 +1035,11 @@ subroutine remap_src_to_sub_grid(n0, h0, u0, ppoly0_E, ppoly0_coefs, n1, h_sub, 
     if (h0(i0)>0.) then
       xb = dh0_eff / h0(i0) ! This expression yields xa <= xb <= 1.0
       xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
-      u_sub(i_sub) = average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, xa, xb)
+      if (method == INTEGRATION_PPM) then
+        u_sub(i_sub) = average_value_PPM(u0(i0), ppoly0_E(i0,1), ppoly0_E(i0,2), xa, xb)
+      else
+        u_sub(i_sub) = average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, xa, xb)
+      endif
     else ! Vanished cell
       xb = 1.
       u_sub(i_sub) = u0(i0)
@@ -1069,7 +1077,11 @@ subroutine remap_src_to_sub_grid(n0, h0, u0, ppoly0_E, ppoly0_coefs, n1, h_sub, 
   if (h0(i0)>0.) then
     xb = dh0_eff / h0(i0) ! This expression yields xa <= xb <= 1.0
     xb = min(1., xb) ! This is only needed when the total target column is wider than the source column
-    u_sub(i_sub) = average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, xa, xb)
+    if (method == INTEGRATION_PPM) then
+      u_sub(i_sub) = average_value_PPM(u0(i0), ppoly0_E(i0,1), ppoly0_E(i0,2), xa, xb)
+    else
+      u_sub(i_sub) = average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, xa, xb)
+    endif
   else ! Vanished cell
     xb = 1.
     u_sub(i_sub) = u0(i0)
@@ -1410,10 +1422,10 @@ real function average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, x
   ! Local variables
   real :: u_ave                 ! The average value of the polynomial over the specified range [A]
   real :: xapxb                 ! A sum of fracional positions [nondim]
-  real :: mx, Ya, Yb, my        ! Various fractional positions [nondim]
+  real :: Ya                    ! A fractional position [nondim]
   real :: xa_2, xb_2            ! Squared fractional positions [nondim]
-  real :: xa2pxb2,  xa2b2ab, Ya2b2ab  ! Sums of squared fractional positions [nondim]
-  real :: a_L, a_R, u_c, a_c    ! Values of the polynomial at various locations [A]
+  real :: xa2pxb2               ! A sum of squared fractional positions [nondim]
+  real :: a_L, a_R              ! Values of the polynomial at the edges of the cell [A]
   real, parameter :: r_3 = 1.0/3.0 ! Used in evaluation of integrated polynomials [nondim]
 
   u_ave = 0. ! Avoids warnings about "potentially unset values"; u_ave is always calculated for legitimate schemes
@@ -1426,25 +1438,7 @@ real function average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, x
             ppoly0_coefs(i0,1)                       &
           + ppoly0_coefs(i0,2) * 0.5 * ( xb + xa ) )
       case ( INTEGRATION_PPM )
-        mx = 0.5 * ( xa + xb )
-        a_L = ppoly0_E(i0, 1)
-        a_R = ppoly0_E(i0, 2)
-        u_c = u0(i0)
-        a_c = 0.5 * ( ( u_c - a_L ) + ( u_c - a_R ) ) ! a_6 / 6
-        if (mx<0.5) then
-          ! This integration of the PPM reconstruction is expressed in distances from the left edge
-          xa2b2ab = (xa*xa+xb*xb)+xa*xb
-          u_ave = a_L + ( ( a_R - a_L ) * mx &
-                          + a_c * ( 3. * ( xb + xa ) - 2.*xa2b2ab ) )
-        else
-          ! This integration of the PPM reconstruction is expressed in distances from the right edge
-          Ya = 1. - xa
-          Yb = 1. - xb
-          my = 0.5 * ( Ya + Yb )
-          Ya2b2ab = (Ya*Ya+Yb*Yb)+Ya*Yb
-          u_ave = a_R  + ( ( a_L - a_R ) * my &
-                           + a_c * ( 3. * ( Yb + Ya ) - 2.*Ya2b2ab ) )
-        endif
+        u_ave = average_value_PPM(u0(i0), ppoly0_E(i0,1), ppoly0_E(i0,2), xa, xb)
       case ( INTEGRATION_PQM )
         xa_2 = xa*xa
         xb_2 = xb*xb
@@ -1478,16 +1472,7 @@ real function average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, x
        !u_ave =        ppoly0_coefs(i0,1)   &
        !      + xa * ( ppoly0_coefs(i0,2)   &
        !      + xa *   ppoly0_coefs(i0,3) )
-        a_L = ppoly0_E(i0, 1)
-        a_R = ppoly0_E(i0, 2)
-        u_c = u0(i0)
-        a_c = 3. * ( ( u_c - a_L ) + ( u_c - a_R ) ) ! a_6
-        Ya = 1. - xa
-        if (xa < 0.5) then
-          u_ave = a_L + xa * ( ( a_R - a_L ) + a_c * Ya )
-        else
-          u_ave = a_R + Ya * ( ( a_L - a_R ) + a_c * xa )
-        endif
+        u_ave = average_value_PPM(u0(i0), ppoly0_E(i0,1), ppoly0_E(i0,2), xa, xb)
       case ( INTEGRATION_PQM )
         u_ave =        ppoly0_coefs(i0,1)   &
               + xa * ( ppoly0_coefs(i0,2)   &
@@ -1502,6 +1487,50 @@ real function average_value_ppoly( n0, u0, ppoly0_E, ppoly0_coefs, method, i0, x
   average_value_ppoly = u_ave
 
 end function average_value_ppoly
+
+!> Returns the average value of a PPM reconstruction within a single source cell, i0,
+!! between the non-dimensional positions xa and xb (xa<=xb) with dimensional
+!! separation dh.  This is the PPM case of average_value_ppoly, in a separate function
+!! that is small enough to be inlined where it is called for each sub-cell.
+real pure function average_value_PPM(u_c, a_L, a_R, xa, xb)
+  real, intent(in) :: u_c !< The mean value of the reconstruction in the cell [A]
+  real, intent(in) :: a_L !< The value of the reconstruction at the left (top) edge of the cell [A]
+  real, intent(in) :: a_R !< The value of the reconstruction at the right (bottom) edge of the cell [A]
+  real, intent(in) :: xa  !< Non-dimensional start position within source cell [nondim]
+  real, intent(in) :: xb  !< Non-dimensional end position within source cell [nondim]
+  ! Local variables
+  real :: mx, Ya, Yb, my    ! Various fractional positions [nondim]
+  real :: xa2b2ab, Ya2b2ab  ! Sums of squared fractional positions [nondim]
+  real :: a_c               ! The PPM curvature term, a_6 / 6 or a_6 [A]
+
+  if (xb > xa) then
+    mx = 0.5 * ( xa + xb )
+    a_c = 0.5 * ( ( u_c - a_L ) + ( u_c - a_R ) ) ! a_6 / 6
+    if (mx<0.5) then
+      ! This integration of the PPM reconstruction is expressed in distances from the left edge
+      xa2b2ab = (xa*xa+xb*xb)+xa*xb
+      average_value_PPM = a_L + ( ( a_R - a_L ) * mx &
+                      + a_c * ( 3. * ( xb + xa ) - 2.*xa2b2ab ) )
+    else
+      ! This integration of the PPM reconstruction is expressed in distances from the right edge
+      Ya = 1. - xa
+      Yb = 1. - xb
+      my = 0.5 * ( Ya + Yb )
+      Ya2b2ab = (Ya*Ya+Yb*Yb)+Ya*Yb
+      average_value_PPM = a_R  + ( ( a_L - a_R ) * my &
+                       + a_c * ( 3. * ( Yb + Ya ) - 2.*Ya2b2ab ) )
+    endif
+  else ! dh == 0.
+    a_c = 3. * ( ( u_c - a_L ) + ( u_c - a_R ) ) ! a_6
+    Ya = 1. - xa
+    if (xa < 0.5) then
+      average_value_PPM = a_L + xa * ( ( a_R - a_L ) + a_c * Ya )
+    else
+      average_value_PPM = a_R + Ya * ( ( a_L - a_R ) + a_c * xa )
+    endif
+  endif
+
+end function average_value_PPM
 
 !> This subroutine checks for sufficient consistence in the extrema and total amounts on the old
 !! and new grids.
