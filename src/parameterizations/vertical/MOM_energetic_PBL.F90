@@ -1133,6 +1133,19 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
   real :: dMLD_min  ! The change in diagnosed mixed layer depth when the guess is min_MLD [Z ~> m]
   real :: dMLD_max  ! The change in diagnosed mixed layer depth when the guess is max_MLD [Z ~> m]
   integer :: OBL_it        ! Iteration counter
+  real :: exp_MKE          ! The nondimensional decay of the mean kinetic energy that can be converted
+                           ! to TKE with mixing at an interface [nondim]
+  real :: MixLen_frac      ! The fractional distance between an interface and MLD_guess, raised
+                           ! to the power MixLen_Exponent [nondim]
+  real, dimension(SZK_(GV)+1) :: &
+    exp_kh_K, &     ! The nondimensional decay of TKE across the layer above each interface, which
+                    ! does not change between iterations on the mixed layer depth [nondim]
+    dt_h_K          ! The timestep divided by the averages of the vertical distances around each
+                    ! interface, which does not change between iterations on the mixed layer depth
+                    ! [T Z-1 ~> s m-1]
+  logical, dimension(SZK_(GV)+1) :: &
+    conv_stable_K   ! True if the layers around each interface are convectively stable, without
+                    ! considering the effects of any mixing.
 
   real :: TKE_used  ! The TKE used to support mixing at an interface [R Z3 T-2 ~> J m-2].
   ! real :: Kd_add    ! The additional diffusivity at an interface [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
@@ -1323,8 +1336,11 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
             MixLen_shape(K) = CS%transLay_scale + (1.0 - CS%transLay_scale) * &
                (max(0.0, (MLD_guess - dz_rsum)*I_MLD) )**2 ! CS%MixLenExponent
           else
-            MixLen_shape(K) = CS%transLay_scale + (1.0 - CS%transLay_scale) * &
-               (max(0.0, (MLD_guess - dz_rsum)*I_MLD) )**CS%MixLenExponent
+            MixLen_frac = max(0.0, (MLD_guess - dz_rsum)*I_MLD)
+            ! 0**MixLenExponent is 0 for positive exponents, so skip the expensive call to pow.
+            if ((MixLen_frac > 0.0) .or. (CS%MixLenExponent <= 0.0)) &
+              MixLen_frac = MixLen_frac**CS%MixLenExponent
+            MixLen_shape(K) = CS%transLay_scale + (1.0 - CS%transLay_scale) * MixLen_frac
           endif
         enddo
       endif
@@ -1357,13 +1373,18 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
       ! different rates.  The following form is often used for mechanical
       ! stirring from the surface, perhaps due to breaking surface gravity
       ! waves and wind-driven turbulence.
-      if (GV%Boussinesq) then
-        Idecay_len_TKE = (CS%TKE_decay * absf / u_star) * GV%H_to_Z
+      if (OBL_it == 1) then
+        if (GV%Boussinesq) then
+          Idecay_len_TKE = (CS%TKE_decay * absf / u_star) * GV%H_to_Z
+        else
+          Idecay_len_TKE = (CS%TKE_decay * absf) / (h_dz_int(K) * u_star)
+        endif
+        exp_kh = 1.0
+        if (Idecay_len_TKE > 0.0) exp_kh = exp(-h(k-1)*Idecay_len_TKE)
+        exp_kh_K(K) = exp_kh  ! Store this value to reuse in subsequent iterations.
       else
-        Idecay_len_TKE = (CS%TKE_decay * absf) / (h_dz_int(K) * u_star)
+        exp_kh = exp_kh_K(K)
       endif
-      exp_kh = 1.0
-      if (Idecay_len_TKE > 0.0) exp_kh = exp(-h(k-1)*Idecay_len_TKE)
       if (CS%TKE_diagnostics) &
         eCD%dTKE_mech_decay = eCD%dTKE_mech_decay + (exp_kh-1.0) * mech_TKE * I_dtdiag
       if (present(TKE_diss_stoch)) then ! perturb the TKE destruction
@@ -1439,17 +1460,23 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
           dSe_t2 = Kddt_h(K-1) * ((S0(k-2) - S0(k-1)) + dSe(k-2))
         endif
       endif
-      dt_h = dt / max(0.5*(dz(k-1)+dz(k)), 1e-15*dz_sum)
+      if (OBL_it == 1) then
+        dt_h = dt / max(0.5*(dz(k-1)+dz(k)), 1e-15*dz_sum)
 
-      !   This tests whether the layers above and below this interface are in
-      ! a convectively stable configuration, without considering any effects of
-      ! mixing at higher interfaces.  It is an approximation to the more
-      ! complete test dPEc_dKd_Kd0 >= 0.0, that would include the effects of
-      ! mixing across interface K-1.  The dT_to_dColHt here are effectively
-      ! mass-weighted estimates of dSV_dT.
-      Convectively_stable = ( 0.0 <= &
-           ( (dT_to_dColHt(k) + dT_to_dColHt(k-1) ) * (T0(k-1)-T0(k)) + &
-             (dS_to_dColHt(k) + dS_to_dColHt(k-1) ) * (S0(k-1)-S0(k)) ) )
+        !   This tests whether the layers above and below this interface are in
+        ! a convectively stable configuration, without considering any effects of
+        ! mixing at higher interfaces.  It is an approximation to the more
+        ! complete test dPEc_dKd_Kd0 >= 0.0, that would include the effects of
+        ! mixing across interface K-1.  The dT_to_dColHt here are effectively
+        ! mass-weighted estimates of dSV_dT.
+        Convectively_stable = ( 0.0 <= &
+             ( (dT_to_dColHt(k) + dT_to_dColHt(k-1) ) * (T0(k-1)-T0(k)) + &
+               (dS_to_dColHt(k) + dS_to_dColHt(k-1) ) * (S0(k-1)-S0(k)) ) )
+        ! Store these values, which do not change with MLD_guess, to reuse in subsequent iterations.
+        dt_h_K(K) = dt_h ; conv_stable_K(K) = Convectively_stable
+      else
+        dt_h = dt_h_K(K) ; Convectively_stable = conv_stable_K(K)
+      endif
 
       if ((mech_TKE + conv_PErel) <= 0.0 .and. Convectively_stable) then
         ! Energy is already exhausted, so set Kd = 0 and cycle or exit?
@@ -1585,7 +1612,9 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
                    dT_to_dColHt_a(k-1), dS_to_dColHt_a(k-1), &
                    PE_chg=PE_chg_g0, dPE_max=PE_chg_max, dPEc_dKd_0=dPEc_dKd_Kd0 )
           convectively_unstable =  (PE_chg_g0 < 0.0) .or. ((vstar == 0.0) .and. (dPEc_dKd_Kd0 < 0.0))
-          MKE_src = dMKE_max*(1.0 - exp(-Kddt_h_g0 * MKE2_Hharm))
+          ! exp(-Kddt_h_g0 * MKE2_Hharm) is 1 if MKE2_Hharm = 0, as it always is if MKE_to_TKE_effic = 0.
+          exp_MKE = 1.0 ; if (MKE2_Hharm /= 0.0) exp_MKE = exp(-Kddt_h_g0 * MKE2_Hharm)
+          MKE_src = dMKE_max*(1.0 - exp_MKE)
         else
           call find_PE_chg(0.0, Kddt_h_g0, hp_a(k-1), h(k), &
                    Th_a(k-1), Sh_a(k-1), Th_b(k), Sh_b(k), &
@@ -1594,7 +1623,9 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
                    dT_to_dColHt(k), dS_to_dColHt(k), &
                    PE_chg=PE_chg_g0, dPE_max=PE_chg_max, dPEc_dKd_0=dPEc_dKd_Kd0 )
           convectively_unstable =  (PE_chg_g0 < 0.0) .or. ((vstar == 0.0) .and. (dPEc_dKd_Kd0 < 0.0))
-          MKE_src = dMKE_max*(1.0 - exp(-Kddt_h_g0 * MKE2_Hharm))
+          ! exp(-Kddt_h_g0 * MKE2_Hharm) is 1 if MKE2_Hharm = 0, as it always is if MKE_to_TKE_effic = 0.
+          exp_MKE = 1.0 ; if (MKE2_Hharm /= 0.0) exp_MKE = exp(-Kddt_h_g0 * MKE2_Hharm)
+          MKE_src = dMKE_max*(1.0 - exp_MKE)
         endif
 
         ! This block checks out different cases to determine Kd at the present interface.
@@ -1658,7 +1689,8 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
             if (dPE_conv > 0.0) then
               Kd(K) = Kd_guess0 ; dPE_conv = PE_chg_g0
             else
-              MKE_src = dMKE_max*(1.0 - exp(-(Kd(K)*dt_h) * MKE2_Hharm))
+              exp_MKE = 1.0 ; if (MKE2_Hharm /= 0.0) exp_MKE = exp(-(Kd(K)*dt_h) * MKE2_Hharm)
+              MKE_src = dMKE_max*(1.0 - exp_MKE)
             endif
           else
             ! The energy change does not vary monotonically with Kddt_h.  Find the maximum?
@@ -1765,8 +1797,9 @@ subroutine ePBL_column(h, dz, u, v, T0, S0, dSV_dT, dSV_dS, SpV_dt, TKE_forcing,
                        dT_to_dColHt(k), dS_to_dColHt(k), &
                        PE_chg=PE_chg, dPEc_dKd=dPEc_dKd)
             endif
-            MKE_src = dMKE_max * (1.0 - exp(-MKE2_Hharm * Kddt_h_guess))
-            dMKE_src_dK = dMKE_max * MKE2_Hharm * exp(-MKE2_Hharm * Kddt_h_guess)
+            exp_MKE = 1.0 ; if (MKE2_Hharm /= 0.0) exp_MKE = exp(-MKE2_Hharm * Kddt_h_guess)
+            MKE_src = dMKE_max * (1.0 - exp_MKE)
+            dMKE_src_dK = dMKE_max * MKE2_Hharm * exp_MKE
 
             TKE_left = tot_TKE + (MKE_src - PE_chg)
             if (debug .and. itt<=20) then
