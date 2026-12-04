@@ -258,10 +258,18 @@ end type diagcs_dsamp
 !! several times in each time step, but they can be expensive to calculate and are often replaced
 !! before any diagnostic uses them.  So diag_update_remap_grids only stores the state that the grids
 !! depend on, and each grid is calculated from the stored state immediately before it is first used.
-!! This gives exactly the same grid as calculating it when the state was stored.
+!! This gives exactly the same grid as calculating it when the state was stored.  Only the part of
+!! each field that the grids are calculated from, the computational domain and the first halo point
+!! around it, is stored.
 type, private :: diag_grid_inputs
   logical, dimension(:), allocatable :: pending !< For each diagnostic vertical coordinate, true if
                                   !! its target grid has not yet been calculated from this state
+  logical, dimension(:), allocatable :: save_deferred !< For each diagnostic vertical coordinate, true
+                                  !! if diag_save_grids was called while its grid was pending, so that
+                                  !! the grid was not saved and diag_restore_grids makes it pending again
+  logical :: h_in_h_begin = .false. !< If true, the thicknesses and vertical extents that the grids
+                                  !! depend on are the ones in h_begin and dz_begin in diag_ctrl, and
+                                  !! they are not stored here as well
   real, dimension(:,:,:), allocatable :: h  !< Layer thicknesses [H ~> m or kg m-2], which are only
                                   !! stored if a coordinate that is in use depends on them
   real, dimension(:,:,:), allocatable :: dz !< Layer vertical extents [Z ~> m], which are only
@@ -3615,6 +3623,8 @@ subroutine diag_mediator_init(G, GV, US, nz, param_file, diag_cs, doc_file_dir)
   allocate(diag_cs%grid_inputs, diag_cs%grid_inputs_ext)
   allocate(diag_cs%grid_inputs%pending(diag_cs%num_diag_coords), source=.false.)
   allocate(diag_cs%grid_inputs_ext%pending(diag_cs%num_diag_coords), source=.false.)
+  allocate(diag_cs%grid_inputs%save_deferred(diag_cs%num_diag_coords), source=.false.)
+  allocate(diag_cs%grid_inputs_ext%save_deferred(diag_cs%num_diag_coords), source=.false.)
 #if defined(DEBUG) || defined(__DO_SAFETY_CHECKS__)
   allocate(diag_cs%h_old(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
 #endif
@@ -3882,12 +3892,26 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   update_extensive_local = .false.
   if (present(update_extensive)) update_extensive_local = update_extensive
 
-  if (id_clock_diag_grid_updates>0) call cpu_clock_begin(id_clock_diag_grid_updates)
-
   if (diag_cs%diag_grid_overridden) then
     call MOM_error(FATAL, "diag_update_remap_grids was called, but current grids in "// &
                           "diagnostic structure have been overridden")
   endif
+
+  ! If diag_save_grids did not save a grid because it had not been calculated yet, and the grids have
+  ! not been restored since, save it now, before the stored state that it depends on is replaced.  This
+  ! does not happen in the usual sequence of calls, in which the grids are restored first.  This is done
+  ! before the clock is started because calc_diag_grid starts the same clock.
+  if (update_intensive_local) then
+    do m=1, diag_cs%num_diag_coords
+      if (diag_cs%grid_inputs%save_deferred(m)) then
+        call calc_pending_diag_grids(diag_cs, m, intensive=.true., extensive=.false.)
+        diag_cs%diag_grid_temp%diag_grids(m)%h(:,:,:) = diag_cs%diag_remap_cs(m)%h(:,:,:)
+        diag_cs%grid_inputs%save_deferred(m) = .false.
+      endif
+    enddo
+  endif
+
+  if (id_clock_diag_grid_updates>0) call cpu_clock_begin(id_clock_diag_grid_updates)
 
   ! Determine the diagnostic grid spacing in height units, if it is needed.
   dz_diag_needed = .false.
@@ -3907,7 +3931,10 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   if (update_extensive_local) then
     diag_cs%h_begin(:,:,:) = diag_cs%h(:,:,:)
     if (dz_diag_needed) diag_cs%dz_begin(:,:,:) = dz_diag(:,:,:)
-    call store_diag_grid_inputs(diag_cs%grid_inputs_ext, diag_cs, h_diag, dz_diag, T_diag, S_diag)
+    ! Unless alternate thicknesses were provided, h_begin and dz_begin now hold the thicknesses and
+    ! vertical extents that the grids for extensive diagnostics depend on, so they are not stored again.
+    call store_diag_grid_inputs(diag_cs%grid_inputs_ext, diag_cs, h_diag, dz_diag, T_diag, S_diag, &
+                                thickness_in_begin=.not.present(alt_h))
   endif
 
 #if defined(DEBUG) || defined(__DO_SAFETY_CHECKS__)
@@ -3931,7 +3958,7 @@ end subroutine diag_update_remap_grids
 
 !> Store a copy of the state from which the target grids of the diagnostic vertical coordinates are
 !! calculated, and record that these grids have to be recalculated before they are next used.
-subroutine store_diag_grid_inputs(inputs, diag_cs, h, dz, T, S)
+subroutine store_diag_grid_inputs(inputs, diag_cs, h, dz, T, S, thickness_in_begin)
   type(diag_grid_inputs), intent(inout) :: inputs  !< The stored state and the status of the grids
   type(diag_ctrl),        intent(in)    :: diag_cs !< Diagnostics control structure
   real, dimension(:,:,:), pointer       :: h  !< Layer thicknesses [H ~> m or kg m-2]
@@ -3939,6 +3966,9 @@ subroutine store_diag_grid_inputs(inputs, diag_cs, h, dz, T, S)
                                               !! be set if a coordinate that is in use is based on them
   real, dimension(:,:,:), pointer       :: T  !< Layer temperatures [C ~> degC]
   real, dimension(:,:,:), pointer       :: S  !< Layer salinities [S ~> ppt]
+  logical,      optional, intent(in)    :: thickness_in_begin !< If true, h and dz are the same as h_begin
+                                              !! and dz_begin in diag_cs, so they are used from there
+                                              !! rather than being stored again
 
   ! Local variables
   logical :: h_needed, dz_needed, TS_needed ! True if a coordinate that is in use depends on these fields
@@ -3958,31 +3988,37 @@ subroutine store_diag_grid_inputs(inputs, diag_cs, h, dz, T, S)
       if (diag_remap_grid_uses_TS(diag_cs%diag_remap_cs(m))) TS_needed = .true.
     endif
   enddo
+  inputs%h_in_h_begin = .false.
+  if (present(thickness_in_begin)) inputs%h_in_h_begin = thickness_in_begin
+  if (inputs%h_in_h_begin) then
+    h_needed = .false. ; dz_needed = .false.
+  endif
 
   ! Store the fields that are needed, and release the storage for any that no longer are, which
-  ! can happen once it is known which coordinates the diagnostics that were requested use.
+  ! can happen once it is known which coordinates the diagnostics that were requested use.  The
+  ! points that are not copied by copy_diag_grid_input are never used, but they are set to zero.
   isd = diag_cs%G%isd ; ied = diag_cs%G%ied ; jsd = diag_cs%G%jsd ; jed = diag_cs%G%jed
   nz = diag_cs%GV%ke
   if (h_needed) then
-    if (.not.allocated(inputs%h)) allocate(inputs%h(isd:ied,jsd:jed,nz))
-    inputs%h(:,:,:) = h(:,:,:)
+    if (.not.allocated(inputs%h)) allocate(inputs%h(isd:ied,jsd:jed,nz), source=0.0)
+    call copy_diag_grid_input(diag_cs%G, nz, h, inputs%h)
   elseif (allocated(inputs%h)) then
     deallocate(inputs%h)
   endif
   if (dz_needed) then
-    if (.not.allocated(inputs%dz)) allocate(inputs%dz(isd:ied,jsd:jed,nz))
-    inputs%dz(:,:,:) = dz(:,:,:)
+    if (.not.allocated(inputs%dz)) allocate(inputs%dz(isd:ied,jsd:jed,nz), source=0.0)
+    call copy_diag_grid_input(diag_cs%G, nz, dz, inputs%dz)
   elseif (allocated(inputs%dz)) then
     deallocate(inputs%dz)
   endif
   if (TS_needed) then
     if (associated(T)) then
-      if (.not.allocated(inputs%T)) allocate(inputs%T(isd:ied,jsd:jed,nz))
-      inputs%T(:,:,:) = T(:,:,:)
+      if (.not.allocated(inputs%T)) allocate(inputs%T(isd:ied,jsd:jed,nz), source=0.0)
+      call copy_diag_grid_input(diag_cs%G, nz, T, inputs%T)
     endif
     if (associated(S)) then
-      if (.not.allocated(inputs%S)) allocate(inputs%S(isd:ied,jsd:jed,nz))
-      inputs%S(:,:,:) = S(:,:,:)
+      if (.not.allocated(inputs%S)) allocate(inputs%S(isd:ied,jsd:jed,nz), source=0.0)
+      call copy_diag_grid_input(diag_cs%G, nz, S, inputs%S)
     endif
   else
     if (allocated(inputs%T)) deallocate(inputs%T)
@@ -3990,6 +4026,26 @@ subroutine store_diag_grid_inputs(inputs, diag_cs, h, dz, T, S)
   endif
 
 end subroutine store_diag_grid_inputs
+
+!> Copy the part of a field that the target grids of the diagnostic vertical coordinates are calculated
+!! from, which is the computational domain and the first halo point around it (see diag_remap_update),
+!! to its stored copy.
+subroutine copy_diag_grid_input(G, nz, field, stored)
+  type(ocean_grid_type), intent(in)    :: G  !< The ocean's grid structure
+  integer,               intent(in)    :: nz !< The number of layers
+  real, dimension(G%isd:G%ied,G%jsd:G%jed,nz), &
+                         intent(in)    :: field  !< The field to store in arbitrary units [A ~> a]
+  real, dimension(G%isd:G%ied,G%jsd:G%jed,nz), &
+                         intent(inout) :: stored !< The stored copy of the field [A ~> a]
+
+  ! Local variables
+  integer :: i, j, k
+
+  do k=1,nz ; do j=G%jsc-1,G%jec+1 ; do i=G%isc-1,G%iec+1
+    stored(i,j,k) = field(i,j,k)
+  enddo ; enddo ; enddo
+
+end subroutine copy_diag_grid_input
 
 !> Calculate the target grids of a diagnostic vertical coordinate that have not been calculated since
 !! the state that they depend on was last stored by diag_update_remap_grids.  This has to be called
@@ -4015,37 +4071,23 @@ end subroutine calc_pending_diag_grids
 subroutine calc_diag_grid(diag_cs, m, inputs, extensive)
   type(diag_ctrl),                intent(in)    :: diag_cs !< Diagnostics control structure
   integer,                        intent(in)    :: m       !< The index of the diagnostic vertical coordinate
-  type(diag_grid_inputs), target, intent(inout) :: inputs  !< The stored state that the grid depends on
+  type(diag_grid_inputs),         intent(inout) :: inputs  !< The stored state that the grid depends on
   logical,                        intent(in)    :: extensive !< If true, calculate the grid for extensive
                                                            !! diagnostics, otherwise that for intensive diagnostics
 
-  ! Local variables
-  real, dimension(:,:,:), pointer :: h ! The stored thicknesses [H ~> m or kg m-2] or vertical
-                                       ! extents [Z ~> m], depending on the coordinate
-  real, dimension(:,:,:), pointer :: T ! The stored temperatures [C ~> degC], or a placeholder
-  real, dimension(:,:,:), pointer :: S ! The stored salinities [S ~> ppt], or a placeholder
-
   if (id_clock_diag_grid_updates>0) call cpu_clock_begin(id_clock_diag_grid_updates)
 
-  if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
-    h => inputs%dz
+  if (inputs%h_in_h_begin) then
+    ! The thicknesses or vertical extents that this grid depends on are those in h_begin or dz_begin.
+    if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
+      call update_diag_grid(diag_cs, m, diag_cs%dz_begin, inputs, extensive)
+    else
+      call update_diag_grid(diag_cs, m, diag_cs%h_begin, inputs, extensive)
+    endif
+  elseif (diag_cs%diag_remap_cs(m)%Z_based_coord) then
+    call update_diag_grid(diag_cs, m, inputs%dz, inputs, extensive)
   else
-    h => inputs%h
-  endif
-  if (diag_remap_grid_uses_TS(diag_cs%diag_remap_cs(m))) then
-    T => inputs%T ; S => inputs%S
-  else
-    ! This coordinate does not use the temperatures and salinities, so they may not have been
-    ! stored, and the thicknesses stand in for them in the argument list.
-    T => h ; S => h
-  endif
-
-  if (extensive) then
-    call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h, T, S, &
-                           diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
-  else
-    call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h, T, S, &
-                           diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+    call update_diag_grid(diag_cs, m, inputs%h, inputs, extensive)
   endif
   inputs%pending(m) = .false.
   inputs%n_calculated = inputs%n_calculated + 1
@@ -4053,6 +4095,40 @@ subroutine calc_diag_grid(diag_cs, m, inputs, extensive)
   if (id_clock_diag_grid_updates>0) call cpu_clock_end(id_clock_diag_grid_updates)
 
 end subroutine calc_diag_grid
+
+!> Calculate a target grid of a diagnostic vertical coordinate from the given thicknesses or vertical
+!! extents and the stored temperatures and salinities.
+subroutine update_diag_grid(diag_cs, m, h, inputs, extensive)
+  type(diag_ctrl),        intent(in) :: diag_cs !< Diagnostics control structure
+  integer,                intent(in) :: m       !< The index of the diagnostic vertical coordinate
+  real, dimension(diag_cs%G%isd:diag_cs%G%ied,diag_cs%G%jsd:diag_cs%G%jed,diag_cs%GV%ke), &
+                          intent(in) :: h       !< The thicknesses [H ~> m or kg m-2] or vertical extents
+                                                !! [Z ~> m] that the grid depends on, depending on the coordinate
+  type(diag_grid_inputs), intent(in) :: inputs  !< The stored state that the grid depends on
+  logical,                intent(in) :: extensive !< If true, calculate the grid for extensive
+                                                !! diagnostics, otherwise that for intensive diagnostics
+
+  if (diag_remap_grid_uses_TS(diag_cs%diag_remap_cs(m))) then
+    if (extensive) then
+      call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h, inputs%T, &
+                             inputs%S, diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
+    else
+      call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h, inputs%T, &
+                             inputs%S, diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+    endif
+  else
+    ! This coordinate does not use the temperatures and salinities, so they may not have been
+    ! stored, and the thicknesses stand in for them in the argument list.
+    if (extensive) then
+      call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h, h, h, &
+                             diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
+    else
+      call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h, h, h, &
+                             diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+    endif
+  endif
+
+end subroutine update_diag_grid
 
 !> Sets up the 2d and 3d masks for native diagnostics
 subroutine diag_masks_set(G, nz, diag_cs)
@@ -4485,8 +4561,13 @@ subroutine diag_save_grids(diag)
 
   do m = 1,diag%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) then
-      call calc_pending_diag_grids(diag, m, intensive=.true., extensive=.false.)
-      diag%diag_grid_temp%diag_grids(m)%h(:,:,:) = diag%diag_remap_cs(m)%h(:,:,:)
+      ! A grid that has not been calculated from the stored state yet is not calculated just to be
+      ! saved.  Instead diag_restore_grids makes it pending again, so that if it is used it is calculated
+      ! from the same stored state, which gives the same grid.  The stored state can not be replaced in
+      ! between without the grid being saved first (see diag_update_remap_grids).
+      diag%grid_inputs%save_deferred(m) = diag%grid_inputs%pending(m)
+      if (.not.diag%grid_inputs%save_deferred(m)) &
+        diag%diag_grid_temp%diag_grids(m)%h(:,:,:) = diag%diag_remap_cs(m)%h(:,:,:)
     endif
   enddo
 
@@ -4504,9 +4585,15 @@ subroutine diag_restore_grids(diag)
   diag%diag_grid_overridden = .false.
   do m = 1,diag%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) then
-      ! The saved grid replaces the grid that would have been calculated from the stored state.
-      diag%grid_inputs%pending(m) = .false.
-      diag%diag_remap_cs(m)%h(:,:,:) = diag%diag_grid_temp%diag_grids(m)%h(:,:,:)
+      if (diag%grid_inputs%save_deferred(m)) then
+        ! This grid was not saved because it had not been calculated yet, so it is pending again.
+        diag%grid_inputs%pending(m) = .true.
+        diag%grid_inputs%save_deferred(m) = .false.
+      else
+        ! The saved grid replaces the grid that would have been calculated from the stored state.
+        diag%grid_inputs%pending(m) = .false.
+        diag%diag_remap_cs(m)%h(:,:,:) = diag%diag_grid_temp%diag_grids(m)%h(:,:,:)
+      endif
     endif
   enddo
 
