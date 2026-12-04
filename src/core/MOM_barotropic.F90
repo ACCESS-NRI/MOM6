@@ -478,7 +478,7 @@ subroutine btstep(U_in, V_in, eta_in, dt, bc_accel_u, bc_accel_v, forces, pbce, 
                   eta_PF_in, U_Cor, V_Cor, accel_layer_u, accel_layer_v, &
                   eta_out, uhbtav, vhbtav, G, GV, US, CS, &
                   visc_rem_u, visc_rem_v, SpV_avg, ADp, OBC, BT_cont, eta_PF_start, &
-                  taux_bot, tauy_bot, uh0, vh0, u_uh0, v_vh0, etaav)
+                  taux_bot, tauy_bot, uh0, vh0, u_uh0, v_vh0, etaav, taux_ice, tauy_ice)
   type(ocean_grid_type),                   intent(inout) :: G       !< The ocean's grid structure.
   type(verticalGrid_type),                   intent(in)  :: GV      !< The ocean's vertical grid structure.
   type(unit_scale_type),                     intent(in)  :: US      !< A dimensional unit scaling type
@@ -541,6 +541,10 @@ subroutine btstep(U_in, V_in, eta_in, dt, bc_accel_u, bc_accel_v, forces, pbce, 
                                                          !! ocean to the seafloor [R L Z T-2 ~> Pa].
   real, dimension(:,:),                       pointer    :: tauy_bot     !< The meridional bottom frictional stress
                                                          !! from ocean to the seafloor [R L Z T-2 ~> Pa].
+  real, dimension(:,:), optional,             pointer    :: taux_ice     !< The ice-velocity part of the implicit
+                                                         !! zonal ice-ocean stress on the ocean [R L Z T-2 ~> Pa].
+  real, dimension(:,:), optional,             pointer    :: tauy_ice     !< The ice-velocity part of the implicit
+                                                         !! meridional ice-ocean stress on the ocean [R L Z T-2 ~> Pa].
   real, dimension(:,:,:),                     pointer    :: uh0     !< The zonal layer transports at reference
                                                                     !! velocities [H L2 T-1 ~> m3 s-1 or kg s-1].
   real, dimension(:,:,:),                     pointer    :: u_uh0   !< The velocities used to calculate
@@ -1381,6 +1385,18 @@ subroutine btstep(U_in, V_in, eta_in, dt, bc_accel_u, bc_accel_v, forces, pbce, 
   else
     BT_force_v(i,J) = 0.0
   endif ; enddo ; enddo
+  if (present(taux_ice) .and. present(tauy_ice)) then ; if (associated(taux_ice) .and. associated(tauy_ice)) then
+    ! The implicit ice-ocean stress is applied at the surface like the wind stress. Its part that
+    ! depends on the ocean velocity is already in visc_rem, so only the ice-velocity part is added here.
+    !$OMP parallel do default(shared)
+    do j=js,je ; do I=is-1,ie ; if (G%OBCmaskCu(I,j) > 0.0) then
+      BT_force_u(I,j) = BT_force_u(I,j) + taux_ice(I,j) * GV%RZ_to_H * CS%IDatu(I,j)*visc_rem_u(I,j,1)
+    endif ; enddo ; enddo
+    !$OMP parallel do default(shared)
+    do J=js-1,je ; do i=is,ie ; if (G%OBCmaskCv(i,J) > 0.0) then
+      BT_force_v(i,J) = BT_force_v(i,J) + tauy_ice(i,J) * GV%RZ_to_H * CS%IDatv(i,J)*visc_rem_v(i,J,1)
+    endif ; enddo ; enddo
+  endif ; endif
   if (associated(taux_bot) .and. associated(tauy_bot)) then
     !$OMP parallel do default(shared)
     do j=js,je ; do I=is-1,ie ; if (G%mask2dCu(I,j) > 0.0) then

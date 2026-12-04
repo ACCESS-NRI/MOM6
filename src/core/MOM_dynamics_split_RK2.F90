@@ -76,6 +76,7 @@ use MOM_unit_scaling,          only : unit_scale_type
 use MOM_vert_friction,         only : vertvisc, vertvisc_coef, vertvisc_remnant
 use MOM_vert_friction,         only : vertvisc_init, vertvisc_end, vertvisc_CS
 use MOM_vert_friction,         only : updateCFLtruncationValue, vertFPmix
+use MOM_vert_friction,         only : vertvisc_ice_stress_bt
 use MOM_verticalGrid,          only : verticalGrid_type, get_thickness_units
 use MOM_verticalGrid,          only : get_flux_units, get_tr_flux_units
 use MOM_wave_interface,        only : wave_parameters_CS, Stokes_PGF
@@ -151,6 +152,10 @@ type, public :: MOM_dyn_split_RK2_CS ; private
                                                        !! to the seafloor [R L Z T-2 ~> Pa]
   real, pointer, dimension(:,:) :: tauy_bot => NULL()  !< frictional y-bottom stress from the ocean
                                                        !! to the seafloor [R L Z T-2 ~> Pa]
+  real, pointer, dimension(:,:) :: taux_ice_bt => NULL() !< The ice-velocity part of the implicit zonal
+                                                       !! ice-ocean stress, for the barotropic solver [R L Z T-2 ~> Pa]
+  real, pointer, dimension(:,:) :: tauy_ice_bt => NULL() !< The ice-velocity part of the implicit meridional
+                                                       !! ice-ocean stress, for the barotropic solver [R L Z T-2 ~> Pa]
   type(BT_cont_type), pointer   :: BT_cont  => NULL()  !<  A structure with elements that describe the
                                                        !! effective summed open face areas as a function
                                                        !! of barotropic flow.
@@ -387,6 +392,10 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
                                 ! for the barotropic solver [H ~> m or kg m-2]
     taux_bot => NULL(), &       ! A pointer to the zonal bottom stress in some cases [R L Z T-2 ~> Pa]
     tauy_bot => NULL(), &       ! A pointer to the meridional bottom stress in some cases [R L Z T-2 ~> Pa]
+    taux_ice => NULL(), &       ! A pointer to the ice-velocity part of the implicit zonal ice-ocean
+                                ! stress, if that is active [R L Z T-2 ~> Pa]
+    tauy_ice => NULL(), &       ! A pointer to the ice-velocity part of the implicit meridional ice-ocean
+                                ! stress, if that is active [R L Z T-2 ~> Pa]
     ! This pointer is just used as shorthand for CS%eta.
     eta => NULL()               ! A pointer to the instantaneous free surface height (in Boussinesq
                                 ! mode) or column mass anomaly (in non-Boussinesq mode) [H ~> m or kg m-2]
@@ -618,6 +627,10 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
   call thickness_to_dz(h, tv, dz, G, GV, US, halo_size=1)
   call vertvisc_coef(up, vp, h, dz, forces, visc, tv, dt, G, GV, US, CS%vertvisc_CSp, CS%OBC, VarMix)
   call vertvisc_remnant(visc, CS%visc_rem_u, CS%visc_rem_v, dt, G, GV, US, CS%vertvisc_CSp)
+  ! The ice-velocity part of the implicit ice-ocean stress forces the barotropic solver.
+  if (vertvisc_ice_stress_bt(CS%vertvisc_CSp, G, GV, CS%taux_ice_bt, CS%tauy_ice_bt)) then
+    taux_ice => CS%taux_ice_bt ; tauy_ice => CS%tauy_ice_bt
+  endif
   call cpu_clock_end(id_clock_vertvisc)
   if (showCallTree) call callTree_wayPoint("done with vertvisc_coef (step_MOM_dyn_split_RK2)")
 
@@ -685,7 +698,8 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
   call btstep(u_inst, v_inst, eta, dt, u_bc_accel, v_bc_accel, forces, CS%pbce, CS%eta_PF, u_av, v_av, &
               CS%u_accel_bt, CS%v_accel_bt, eta_pred, CS%uhbt, CS%vhbt, G, GV, US, &
               CS%barotropic_CSp, CS%visc_rem_u, CS%visc_rem_v, SpV_avg, CS%ADp, CS%OBC, CS%BT_cont, &
-              eta_PF_start, taux_bot, tauy_bot, uh_ptr, vh_ptr, u_ptr, v_ptr)
+              eta_PF_start, taux_bot, tauy_bot, uh_ptr, vh_ptr, u_ptr, v_ptr, &
+              taux_ice=taux_ice, tauy_ice=tauy_ice)
   if (showCallTree) call callTree_leave("btstep()")
   call cpu_clock_end(id_clock_btstep)
 
@@ -777,6 +791,10 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
     call vertvisc_remnant(visc, CS%visc_rem_u, CS%visc_rem_v, dt_pred, G, GV, US, CS%vertvisc_CSp)
   else
     call vertvisc_remnant(visc, CS%visc_rem_u, CS%visc_rem_v, dt, G, GV, US, CS%vertvisc_CSp)
+  endif
+  ! Update the ice-velocity part of the implicit ice-ocean stress to match visc_rem.
+  if (vertvisc_ice_stress_bt(CS%vertvisc_CSp, G, GV, CS%taux_ice_bt, CS%tauy_ice_bt)) then
+    taux_ice => CS%taux_ice_bt ; tauy_ice => CS%tauy_ice_bt
   endif
   call cpu_clock_end(id_clock_vertvisc)
 
@@ -947,7 +965,8 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
   call btstep(u_inst, v_inst, eta, dt, u_bc_accel, v_bc_accel, forces, CS%pbce, CS%eta_PF, u_av, v_av, &
               CS%u_accel_bt, CS%v_accel_bt, eta_pred, CS%uhbt, CS%vhbt, G, GV, US, &
               CS%barotropic_CSp, CS%visc_rem_u, CS%visc_rem_v, SpV_avg, CS%ADp, CS%OBC, CS%BT_cont, &
-              eta_PF_start, taux_bot, tauy_bot, uh_ptr, vh_ptr, u_ptr, v_ptr, etaav=eta_av)
+              eta_PF_start, taux_bot, tauy_bot, uh_ptr, vh_ptr, u_ptr, v_ptr, etaav=eta_av, &
+              taux_ice=taux_ice, tauy_ice=tauy_ice)
   if (CS%id_deta_dt>0) then
     do j=js,je ; do i=is,ie ; deta_dt(i,j) = (eta_pred(i,j) - eta(i,j))*Idt_bc ; enddo ; enddo
   endif
@@ -1265,6 +1284,8 @@ subroutine register_restarts_dyn_split_RK2(HI, GV, US, param_file, CS, restart_C
 
   allocate(CS%taux_bot(IsdB:IedB,jsd:jed), source = 0.0)
   allocate(CS%tauy_bot(isd:ied,JsdB:JedB), source = 0.0)
+  allocate(CS%taux_ice_bt(IsdB:IedB,jsd:jed), source = 0.0)
+  allocate(CS%tauy_ice_bt(isd:ied,JsdB:JedB), source = 0.0)
 
   thickness_units = get_thickness_units(GV)
   flux_units = get_flux_units(GV)
@@ -1946,6 +1967,7 @@ subroutine end_dyn_split_RK2(CS)
   DEALLOC_(CS%PFu)   ; DEALLOC_(CS%PFv)
 
   if (associated(CS%taux_bot)) deallocate(CS%taux_bot)
+  if (associated(CS%taux_ice_bt)) deallocate(CS%taux_ice_bt, CS%tauy_ice_bt)
   if (associated(CS%tauy_bot)) deallocate(CS%tauy_bot)
 
   DEALLOC_(CS%uhbt) ; DEALLOC_(CS%vhbt)

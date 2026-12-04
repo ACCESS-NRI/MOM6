@@ -43,6 +43,7 @@ implicit none ; private
 public vertvisc, vertvisc_remnant, vertvisc_coef
 public vertvisc_limit_vel, vertvisc_init, vertvisc_end
 public updateCFLtruncationValue
+public vertvisc_ice_stress_bt
 public vertFPmix
 
 ! A note on unit descriptions in comments: MOM6 uses units that can be rescaled for dimensional
@@ -1322,6 +1323,32 @@ subroutine vertvisc_remnant(visc, visc_rem_u, visc_rem_v, dt, G, GV, US, CS)
                   scalar_pair=.true.)
   endif
 end subroutine vertvisc_remnant
+
+!> Return the part of the implicit ice-ocean stress that is set by the ice velocity,
+!! H_to_RZ * a1_ice * u_ice, for use as a surface forcing in the barotropic solver.
+!! The part proportional to the ocean velocity is in the surface coupling coefficient,
+!! and so is already in the viscous remnant used by the barotropic solver.
+!! Returns false (and leaves the arrays unchanged) if the implicit ice-ocean drag is not active.
+logical function vertvisc_ice_stress_bt(CS, G, GV, taux_ice, tauy_ice)
+  type(vertvisc_CS),       intent(in)    :: CS  !< Vertical viscosity control structure
+  type(ocean_grid_type),   intent(in)    :: G   !< Ocean grid structure
+  type(verticalGrid_type), intent(in)    :: GV  !< Ocean vertical grid structure
+  real, dimension(SZIB_(G),SZJ_(G)), intent(inout) :: taux_ice !< Zonal ice-velocity part of the
+                                                 !! ice-ocean stress [R L Z T-2 ~> Pa]
+  real, dimension(SZI_(G),SZJB_(G)), intent(inout) :: tauy_ice !< Meridional ice-velocity part of the
+                                                 !! ice-ocean stress [R L Z T-2 ~> Pa]
+  integer :: i, j
+
+  vertvisc_ice_stress_bt = CS%ice_drag_implicit .and. allocated(CS%a1_ice_u)
+  if (.not. vertvisc_ice_stress_bt) return
+
+  do j=G%jsc,G%jec ; do I=G%IscB,G%IecB
+    taux_ice(I,j) = GV%H_to_RZ * CS%a1_ice_u(I,j) * CS%u_ice_u(I,j)
+  enddo ; enddo
+  do J=G%JscB,G%JecB ; do i=G%isc,G%iec
+    tauy_ice(i,J) = GV%H_to_RZ * CS%a1_ice_v(i,J) * CS%v_ice_v(i,J)
+  enddo ; enddo
+end function vertvisc_ice_stress_bt
 
 
 !> Calculate the coupling coefficients (CS%a_u, CS%a_v, CS%a_u_gl90, CS%a_v_gl90)
