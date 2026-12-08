@@ -89,6 +89,8 @@ type, public :: surface_forcing_CS ; private
   real :: gust_const            !< constant unresolved background gustiness for ustar [R L Z T-2 ~> Pa]
   logical :: read_gust_2d       !< If true, use a 2-dimensional gustiness supplied
                                 !! from an input file.
+  logical :: ice_drag_implicit  !< If true, the ice-ocean stress is applied as an implicit drag in
+                                !! vertvisc and must be added to the stress magnitude used for ustar.
   real, pointer, dimension(:,:) :: &
     TKE_tidal => NULL(), &      !< turbulent kinetic energy introduced to the
                                 !! bottom boundary layer by drag on the tidal flows [R Z3 T-3 ~> W m-2]
@@ -761,7 +763,7 @@ end subroutine convert_IOB_to_fluxes
 !> This subroutine translates the Ice_ocean_boundary_type into a MOM
 !! mechanical forcing type, including changes of units, sign conventions,
 !! and putting the fields into arrays with MOM-standard halos.
-subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
+subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS, sfc_state)
   type(ice_ocean_boundary_type), &
                    target, intent(in)    :: IOB    !< An ice-ocean boundary type with fluxes to drive
                                                    !! the ocean in a coupled model
@@ -773,6 +775,8 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   type(unit_scale_type),   intent(in)    :: US     !< A dimensional unit scaling type
   type(surface_forcing_CS),pointer       :: CS     !< A pointer to the control structure returned by a
                                                    !! previous call to surface_forcing_init.
+  type(surface), optional, intent(in)    :: sfc_state !< The ocean surface state, used for the
+                                                   !! ice-ocean velocity difference in ustar.
 
   ! local variables
   real, dimension(SZIB_(G),SZJB_(G)) :: &
@@ -788,6 +792,9 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   real :: Irho0         !< inverse of the mean density in [Z L-1 R-1 ~> m3 kg-1]
   real :: taux2, tauy2  !< squared wind stresses [R2 Z2 L2 T-4 ~> Pa2]
   real :: tau_mag       !< magnitude of the wind stress [R Z L T-2 ~> Pa]
+  real :: du_ice, dv_ice !< ice-ocean velocity difference at h points [L T-1 ~> m s-1]
+  real :: ice_drag      !< ice-ocean drag coefficient times density and speed [R Z T-1 ~> kg m-2 s-1]
+  real :: taux_tot, tauy_tot !< wind plus ice-ocean stress at h points [R Z L T-2 ~> Pa]
   real :: Pa_conversion ! A unit conversion factor from Pa to the internal wind stress units [R Z L T-2 Pa-1 ~> 1]
   real :: stress_conversion ! A unit conversion factor from Pa times any stress multiplier [R Z L T-2 Pa-1 ~> 1]
   real :: I_GEarth      !< The inverse of the gravitational acceleration [T2 Z L-2 ~> s2 m-1]
@@ -1031,6 +1038,27 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
     enddo ; enddo
 
   endif   ! endif for wind related fields
+
+  ! With implicit ice-ocean drag, the ice-ocean stress is applied in vertvisc rather than through
+  ! forces%taux and forces%tauy, so add it here to the stress magnitude and friction velocity used
+  ! for mixing, using the ice-ocean velocity difference at the start of the coupling interval.
+  if (CS%ice_drag_implicit .and. present(sfc_state) .and. associated(forces%ice_cdn_h) .and. &
+      associated(forces%ice_u_h) .and. associated(forces%ice_v_h)) then
+    if (allocated(sfc_state%u) .and. allocated(sfc_state%v)) then
+      do j=js,je ; do i=is,ie ; if (forces%ice_cdn_h(i,j) > 0.0) then
+        du_ice = forces%ice_u_h(i,j) - 0.5 * (sfc_state%u(I-1,j) + sfc_state%u(I,j))
+        dv_ice = forces%ice_v_h(i,j) - 0.5 * (sfc_state%v(i,J-1) + sfc_state%v(i,J))
+        ice_drag = US%L_to_Z * CS%Rho0 * forces%ice_cdn_h(i,j) * sqrt(du_ice**2 + dv_ice**2)
+        taux_tot = 0.5 * (forces%taux(I-1,j) + forces%taux(I,j)) + ice_drag * du_ice
+        tauy_tot = 0.5 * (forces%tauy(i,J-1) + forces%tauy(i,J)) + ice_drag * dv_ice
+        gustiness = CS%gust_const
+        if (CS%read_gust_2d) gustiness = CS%gust(i,j)
+        tau_mag = sqrt(taux_tot**2 + tauy_tot**2)
+        forces%tau_mag(i,j) = US%L_to_Z * (gustiness + tau_mag)
+        forces%ustar(i,j) = sqrt(gustiness*Irho0 + Irho0*tau_mag)
+      endif ; enddo ; enddo
+    endif
+  endif
 
   ! wave to ocean coupling
   if ( associated(IOB%ustkb) ) then
@@ -1495,6 +1523,8 @@ subroutine surface_forcing_init(Time, G, US, param_file, diag, CS, restore_salt,
   call get_param(param_file, mdl, "READ_GUST_2D", CS%read_gust_2d, &
                  "If true, use a 2-dimensional gustiness supplied from "//&
                  "an input file", default=.false.)
+  call get_param(param_file, mdl, "ICE_OCEAN_DRAG_IMPLICIT", CS%ice_drag_implicit, &
+                 default=.false., do_not_log=.true.)  ! This is logged from MOM_vert_friction.
   call get_param(param_file, mdl, "GUST_CONST", CS%gust_const, &
                "The background gustiness in the winds.", &
                units="Pa", default=0.0, scale=US%kg_m3_to_R*US%m_s_to_L_T**2*US%L_to_Z)

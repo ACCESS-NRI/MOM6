@@ -594,7 +594,7 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   weight = 1.0
 
   call convert_IOB_to_forces(Ice_ocean_boundary, OS%forces, index_bnds, OS%Time, &
-                             OS%grid, OS%US, OS%forcing_CSp)
+                             OS%grid, OS%US, OS%forcing_CSp, OS%sfc_state)
 
   if (OS%fluxes%fluxes_used) then
 
