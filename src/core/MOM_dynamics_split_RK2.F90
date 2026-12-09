@@ -76,7 +76,7 @@ use MOM_unit_scaling,          only : unit_scale_type
 use MOM_vert_friction,         only : vertvisc, vertvisc_coef, vertvisc_remnant
 use MOM_vert_friction,         only : vertvisc_init, vertvisc_end, vertvisc_CS
 use MOM_vert_friction,         only : updateCFLtruncationValue, vertFPmix
-use MOM_vert_friction,         only : vertvisc_ice_stress_bt
+use MOM_vert_friction,         only : vertvisc_ice_stress_bt, vertvisc_ice_drag_coef
 use MOM_verticalGrid,          only : verticalGrid_type, get_thickness_units
 use MOM_verticalGrid,          only : get_flux_units, get_tr_flux_units
 use MOM_wave_interface,        only : wave_parameters_CS, Stokes_PGF
@@ -457,6 +457,9 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
       call check_redundant("Start predictor uh ", uh, vh, G, unscale=GV%H_to_MKS*US%L_to_m**2*US%s_to_T)
     endif
   endif
+
+  ! Set the implicit ice-ocean drag coefficients from the start-of-step velocities.
+  call vertvisc_ice_drag_coef(u_inst, v_inst, forces, G, GV, US, CS%vertvisc_CSp)
 
   dyn_p_surf = associated(p_surf_begin) .and. associated(p_surf_end)
   if (dyn_p_surf) then
