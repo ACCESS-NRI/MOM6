@@ -947,7 +947,8 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
              dhdy_halo(ocean_grid%isd:ocean_grid%ied,ocean_grid%jsd:ocean_grid%jed), source=0.0_ESMF_KIND_R8)
     dhdx_halo(isc+i0:iec+i0,jsc+j0:jec+j0) = dhdx(:,:)
     dhdy_halo(isc+i0:iec+i0,jsc+j0:jec+j0) = dhdy(:,:)
-    call pass_vector(dhdx_halo, dhdy_halo, ocean_grid%domain, stagger=AGRID)
+    ! The face average needs just the nearest halo row or column.
+    call pass_vector(dhdx_halo, dhdy_halo, ocean_grid%domain, stagger=AGRID, halo=1)
 
     ! Average the limited grid-aligned slopes to the east and north faces.
     ! Store the results in the output-sized arrays, using the face masks.
