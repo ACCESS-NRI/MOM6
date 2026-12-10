@@ -87,6 +87,7 @@ public ocean_model_restart
 public ice_ocn_bnd_type_chksum
 public ocean_public_type_chksum
 public get_ocean_grid, query_ocean_state
+public get_ocean_center_currents
 public get_eps_omesh
 public stoch_restart_needed
 public get_ocean_mask
@@ -1046,12 +1047,8 @@ subroutine convert_state_to_ocean_type(sfc_state, Ocean_sfc, G, US, patm, press_
   endif
 
   if (Ocean_sfc%stagger == AGRID) then
-    do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
-      Ocean_sfc%u_surf(i,j) = G%mask2dT(i+i0,j+j0) * US%L_T_to_m_s * &
-                0.5*(sfc_state%u(I+i0,j+j0)+sfc_state%u(I-1+i0,j+j0))
-      Ocean_sfc%v_surf(i,j) = G%mask2dT(i+i0,j+j0) * US%L_T_to_m_s * &
-                0.5*(sfc_state%v(i+i0,J+j0)+sfc_state%v(i+i0,J-1+j0))
-    enddo ; enddo
+    call center_surface_currents(sfc_state, G, US, isc_bnd, iec_bnd, jsc_bnd, jec_bnd, &
+        Ocean_sfc%u_surf, Ocean_sfc%v_surf)
   elseif (Ocean_sfc%stagger == BGRID_NE) then
     do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
       Ocean_sfc%u_surf(i,j) = G%mask2dBu(I+i0,J+j0) * US%L_T_to_m_s * &
@@ -1079,6 +1076,41 @@ subroutine convert_state_to_ocean_type(sfc_state, Ocean_sfc, G, US, patm, press_
   endif
 
 end subroutine convert_state_to_ocean_type
+
+!> Convert native surface currents to cell centers on the coupling output domain.
+subroutine center_surface_currents(sfc_state, G, US, isc_bnd, iec_bnd, jsc_bnd, jec_bnd, u, v)
+  type(surface),         intent(in)  :: sfc_state !< Surface state with current halos filled.
+  type(ocean_grid_type), intent(in)  :: G         !< Ocean grid structure.
+  type(unit_scale_type), intent(in)  :: US        !< Dimensional unit scales.
+  integer,               intent(in)  :: isc_bnd, iec_bnd !< Zonal coupling output bounds.
+  integer,               intent(in)  :: jsc_bnd, jec_bnd !< Meridional coupling output bounds.
+  real,                  intent(out) :: u(isc_bnd:iec_bnd,jsc_bnd:jec_bnd) !< Grid i-current at cell centers [m s-1].
+  real,                  intent(out) :: v(isc_bnd:iec_bnd,jsc_bnd:jec_bnd) !< Grid j-current at cell centers [m s-1].
+  integer :: i, j   ! Coupling output indices.
+  integer :: i0, j0 ! Offsets from coupling output indices to the local grid.
+
+  i0 = G%isc - isc_bnd
+  j0 = G%jsc - jsc_bnd
+  do j=jsc_bnd,jec_bnd
+    do i=isc_bnd,iec_bnd
+      u(i,j) = G%mask2dT(i+i0,j+j0) * US%L_T_to_m_s * &
+          0.5 * (sfc_state%u(I+i0,j+j0) + sfc_state%u(I-1+i0,j+j0))
+      v(i,j) = G%mask2dT(i+i0,j+j0) * US%L_T_to_m_s * &
+          0.5 * (sfc_state%v(i+i0,J+j0) + sfc_state%v(i+i0,J-1+j0))
+    enddo
+  enddo
+end subroutine center_surface_currents
+
+!> Get cell-center currents after updating the public ocean surface state.
+subroutine get_ocean_center_currents(OS, isc_bnd, iec_bnd, jsc_bnd, jec_bnd, u, v)
+  type(ocean_state_type), intent(in)  :: OS !< Ocean state with surface velocity halos filled.
+  integer,                intent(in)  :: isc_bnd, iec_bnd !< Zonal coupling output bounds.
+  integer,                intent(in)  :: jsc_bnd, jec_bnd !< Meridional coupling output bounds.
+  real,                   intent(out) :: u(isc_bnd:iec_bnd,jsc_bnd:jec_bnd) !< Grid i-current at cell centers [m s-1].
+  real,                   intent(out) :: v(isc_bnd:iec_bnd,jsc_bnd:jec_bnd) !< Grid j-current at cell centers [m s-1].
+
+  call center_surface_currents(OS%sfc_state, OS%grid, OS%US, isc_bnd, iec_bnd, jsc_bnd, jec_bnd, u, v)
+end subroutine get_ocean_center_currents
 
 !>   This subroutine extracts the surface properties from the ocean's internal
 !! state and stores them in the ocean type returned to the calling ice model.

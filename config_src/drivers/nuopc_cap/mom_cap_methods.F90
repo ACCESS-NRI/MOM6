@@ -21,9 +21,10 @@ use ESMF,                      only: ESMF_TYPEKIND_R8, ESMF_FIELDSTATUS_COMPLETE
 use ESMF,                      only: ESMF_FieldStatus_Flag, ESMF_LOGMSG_ERROR, ESMF_FAILURE, ESMF_MAXSTR
 use ESMF,                      only: operator(/=), operator(==)
 use MOM_ocean_model_nuopc,     only: ocean_public_type, ocean_state_type, get_ocean_mask
+use MOM_ocean_model_nuopc,     only: get_ocean_center_currents
 use MOM_surface_forcing_nuopc, only: ice_ocean_boundary_type
 use MOM_grid,                  only: ocean_grid_type
-use MOM_domains,               only: pass_var
+use MOM_domains,               only: pass_var, pass_vector, AGRID
 use mpp_domains_mod,           only: mpp_get_compute_domain
 
 use MOM_coupler_types,         only: set_coupler_type_data, coupler_type_initialized
@@ -661,12 +662,13 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
 end subroutine mom_import
 
 !> Maps outgoing ocean data to ESMF State
-subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc)
+subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, export_cgrid_fields, rc)
   type(ocean_public_type) , intent(in)    :: ocean_public !< Ocean surface state
   type(ocean_grid_type)   , intent(in)    :: ocean_grid   !< Ocean model grid
   type(ocean_state_type)  , pointer       :: ocean_state  !< Ocean state
   type(ESMF_State)        , intent(inout) :: exportState  !< outgoing data
   type(ESMF_Clock)        , intent(in)    :: clock        !< ESMF clock
+  logical                 , intent(in)   :: export_cgrid_fields !< Export face currents and slopes for sea ice.
   integer                 , intent(inout) :: rc           !< Return code
 
   ! Local variables
@@ -674,6 +676,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   integer                         :: isc, iec, jsc, jec   ! indices
   integer                         :: iloc, jloc           ! indices
   integer                         :: iglob, jglob         ! indices
+  integer                         :: i0, j0               ! Local grid indices minus coupling output indices
   integer                         :: n
   integer                         :: icount
   real                            :: slp_L, slp_R, slp_C
@@ -690,6 +693,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   real(ESMF_KIND_R8), allocatable :: ssh(:,:)
   real(ESMF_KIND_R8), allocatable :: dhdx(:,:), dhdy(:,:)
   real(ESMF_KIND_R8), allocatable :: dhdx_rot(:,:), dhdy_rot(:,:)
+  real(ESMF_KIND_R8), allocatable :: dhdx_halo(:,:), dhdy_halo(:,:) !< Grid-aligned center slopes with halos [m m-1].
   character(len=*)  , parameter   :: subname = '(mom_export)'
 
   rc = ESMF_SUCCESS
@@ -749,16 +753,37 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   allocate(ocz_rot(isc:iec, jsc:jec))
   allocate(ocm_rot(isc:iec, jsc:jec))
 
-  do j = jsc, jec
-    jg = j + ocean_grid%jsc - jsc
-    do i = isc, iec
-      ig = i + ocean_grid%isc - isc
-      ocz(i,j) = ocean_public%u_surf(i,j)
-      ocm(i,j) = ocean_public%v_surf(i,j)
-      ocz_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocz(i,j) + ocean_grid%sin_rot(ig,jg)*ocm(i,j)
-      ocm_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocm(i,j) - ocean_grid%sin_rot(ig,jg)*ocz(i,j)
+  if (export_cgrid_fields) then
+    ! The native grid-aligned currents have already been masked at the E and N faces.
+    call State_SetExport(exportState, 'So_uc', isc, iec, jsc, jec, ocean_public%u_surf, ocean_grid, &
+        rc=rc, apply_center_mask=.false.)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call State_SetExport(exportState, 'So_vc', isc, iec, jsc, jec, ocean_public%v_surf, ocean_grid, &
+        rc=rc, apply_center_mask=.false.)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+
+    ! The atmosphere and waves still use geographic currents at cell centers.
+    call get_ocean_center_currents(ocean_state, isc, iec, jsc, jec, ocz, ocm)
+    do j = jsc, jec
+      jg = j + ocean_grid%jsc - jsc
+      do i = isc, iec
+        ig = i + ocean_grid%isc - isc
+        ocz_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocz(i,j) + ocean_grid%sin_rot(ig,jg)*ocm(i,j)
+        ocm_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocm(i,j) - ocean_grid%sin_rot(ig,jg)*ocz(i,j)
+      enddo
     enddo
-  enddo
+  else
+    do j = jsc, jec
+      jg = j + ocean_grid%jsc - jsc
+      do i = isc, iec
+        ig = i + ocean_grid%isc - isc
+        ocz(i,j) = ocean_public%u_surf(i,j)
+        ocm(i,j) = ocean_public%v_surf(i,j)
+        ocz_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocz(i,j) + ocean_grid%sin_rot(ig,jg)*ocm(i,j)
+        ocm_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocm(i,j) - ocean_grid%sin_rot(ig,jg)*ocz(i,j)
+      enddo
+    enddo
+  endif
 
   call State_SetExport(exportState, 'So_u', isc, iec, jsc, jec, ocz_rot, ocean_grid, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -913,6 +938,36 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
 
   call State_SetExport(exportState, 'So_dhdy', isc, iec, jsc, jec, dhdy_rot, ocean_grid, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
+
+  if (export_cgrid_fields) then
+    ! Fill center-slope halos as a vector so the components change sign across the tripole fold.
+    i0 = ocean_grid%isc - isc
+    j0 = ocean_grid%jsc - jsc
+    allocate(dhdx_halo(ocean_grid%isd:ocean_grid%ied,ocean_grid%jsd:ocean_grid%jed), &
+             dhdy_halo(ocean_grid%isd:ocean_grid%ied,ocean_grid%jsd:ocean_grid%jed), source=0.0_ESMF_KIND_R8)
+    dhdx_halo(isc+i0:iec+i0,jsc+j0:jec+j0) = dhdx(:,:)
+    dhdy_halo(isc+i0:iec+i0,jsc+j0:jec+j0) = dhdy(:,:)
+    call pass_vector(dhdx_halo, dhdy_halo, ocean_grid%domain, stagger=AGRID)
+
+    ! Average the limited grid-aligned slopes to the east and north faces.
+    ! Store the results in the output-sized arrays, using the face masks.
+    do j = jsc, jec
+      jg = j + j0
+      do i = isc, iec
+        ig = i + i0
+        dhdx(i,j) = 0.5 * (dhdx_halo(ig,jg) + dhdx_halo(ig+1,jg)) * ocean_grid%mask2dCu(ig,jg)
+        dhdy(i,j) = 0.5 * (dhdy_halo(ig,jg) + dhdy_halo(ig,jg+1)) * ocean_grid%mask2dCv(ig,jg)
+      enddo
+    enddo
+
+    call State_SetExport(exportState, 'So_dhdxc', isc, iec, jsc, jec, dhdx, ocean_grid, &
+        rc=rc, apply_center_mask=.false.)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call State_SetExport(exportState, 'So_dhdyc', isc, iec, jsc, jec, dhdy, ocean_grid, &
+        rc=rc, apply_center_mask=.false.)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    deallocate(dhdx_halo, dhdy_halo)
+  endif
 
   ! -------
   ! CO2 Flux
@@ -1151,7 +1206,7 @@ subroutine State_GetImport_3d(state, fldname, isc, iec, jsc, jec, lbd, ubd, outp
 end subroutine State_GetImport_3d
 
 !> Map input array to export state
-subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid, areacor, rc)
+subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid, areacor, rc, apply_center_mask)
   type(ESMF_State)      , intent(inout) :: state   !< ESMF state
   character(len=*)      , intent(in)    :: fldname !< Field name
   integer             , intent(in)      :: isc     !< The start i-index of cell centers within
@@ -1167,17 +1222,22 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
   real (ESMF_KIND_R8), optional,  intent(in) :: areacor(:) !< flux area correction factors
                                                            !! applicable to meshes
   integer               , intent(out)   :: rc         !< Return code
+  logical, optional     , intent(in)    :: apply_center_mask !< Apply the tracer-cell mask (default true).
 
   ! local variables
   type(ESMF_StateItem_Flag)     :: itemFlag
   integer                       :: n, i, j, k, i1, j1, ig,jg
   integer                       :: lbnd1,lbnd2
+  integer                       :: row_size ! Number of owned cells in a row.
+  logical                       :: apply_mask
   real(ESMF_KIND_R8), pointer   :: dataPtr1d(:)
   real(ESMF_KIND_R8), pointer   :: dataPtr2d(:,:)
   character(len=*)  , parameter :: subname='(MOM_cap_methods:state_setexport)'
   ! ----------------------------------------------
 
   rc = ESMF_SUCCESS
+  apply_mask = .true.
+  if (present(apply_center_mask)) apply_mask = apply_center_mask
 
   ! Indexing notes:
   ! input array from "ocean_public" uses local indexing without halos
@@ -1192,14 +1252,22 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
       n = 0
-      do j = jsc, jec
-        jg = j + ocean_grid%jsc - jsc
-        do i = isc, iec
-          ig = i + ocean_grid%isc - isc
-          n = n+1
-          dataPtr1d(n) = input(i,j) * ocean_grid%mask2dT(ig,jg)
+      if (apply_mask) then
+        do j = jsc, jec
+          jg = j + ocean_grid%jsc - jsc
+          do i = isc, iec
+            ig = i + ocean_grid%isc - isc
+            n = n+1
+            dataPtr1d(n) = input(i,j) * ocean_grid%mask2dT(ig,jg)
+          enddo
         enddo
-      enddo
+      else
+        row_size = size(input,1)
+        do j = jsc, jec
+          dataPtr1d(n+1:n+row_size) = input(:,j)
+          n = n+row_size
+        enddo
+      endif
       if (present(areacor)) then
         do n = 1,(size(dataPtr1d))
           dataPtr1d(n) = dataPtr1d(n) * areacor(n)
@@ -1221,15 +1289,19 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
       lbnd1 = lbound(dataPtr2d,1)
       lbnd2 = lbound(dataPtr2d,2)
 
-      do j = jsc, jec
-        j1 = j + lbnd2 - jsc
-        jg = j + ocean_grid%jsc - jsc
-        do i = isc, iec
-          i1 = i + lbnd1 - isc
-          ig = i + ocean_grid%isc - isc
-          dataPtr2d(i1,j1)  = input(i,j) * ocean_grid%mask2dT(ig,jg)
+      if (apply_mask) then
+        do j = jsc, jec
+          j1 = j + lbnd2 - jsc
+          jg = j + ocean_grid%jsc - jsc
+          do i = isc, iec
+            i1 = i + lbnd1 - isc
+            ig = i + ocean_grid%isc - isc
+            dataPtr2d(i1,j1)  = input(i,j) * ocean_grid%mask2dT(ig,jg)
+          enddo
         enddo
-      enddo
+      else
+        dataPtr2d(lbnd1:lbnd1+size(input,1)-1,lbnd2:lbnd2+size(input,2)-1) = input(:,:)
+      endif
 
     endif
 

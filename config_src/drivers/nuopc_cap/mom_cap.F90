@@ -7,7 +7,7 @@
 module MOM_cap_mod
 
 use field_manager_mod,        only: field_manager_init, field_manager_end
-use MOM_domains,              only: get_domain_extent
+use MOM_domains,              only: get_domain_extent, CGRID_NE
 use MOM_io,                   only: stdout, io_infra_end
 use MOM_io,                   only: insert_ensemble_appendix
 use mpp_domains_mod,          only: mpp_get_compute_domains
@@ -123,6 +123,7 @@ type ocean_internalstate_type
   type(ocean_public_type),       pointer :: ocean_public_type_ptr
   type(ocean_state_type),        pointer :: ocean_state_type_ptr
   type(ice_ocean_boundary_type), pointer :: ice_ocean_boundary_type_ptr
+  logical :: export_cgrid_fields = .false. !< Export grid-aligned face currents and slopes for sea ice.
 end type
 
 !>  Wrapper-derived type required to associate an internal state instance
@@ -784,6 +785,18 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
       input_restart_file=trim(adjustl(restartfiles)), use_srunoff=use_srunoff)
   endif
 
+  ! The mediator can request grid-aligned surface fields at the C-grid faces.
+  call NUOPC_CompAttributeGet(gcomp, name='grid_ocn', value=cvalue, &
+      isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) then
+    if (trim(cvalue) /= 'A' .and. trim(cvalue) /= 'C') call MOM_error(FATAL, &
+        u_FILE_u//subname//' grid_ocn must be A or C, got '//trim(cvalue))
+    ocean_internalstate%ptr%export_cgrid_fields = trim(cvalue) == 'C'
+    if (ocean_internalstate%ptr%export_cgrid_fields .and. ocean_public%stagger /= CGRID_NE) &
+      call MOM_error(FATAL, u_FILE_u//subname//' grid_ocn = C requires OCEAN_SURFACE_STAGGER = C')
+  endif
+
   call ocean_model_init_sfc(ocean_state, ocean_public)
 
   call get_domain_extent(ocean_public%domain, isc, iec, jsc, jec)
@@ -975,8 +988,16 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_s"       , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_u"       , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_v"       , "will provide")
+  if (ocean_internalstate%ptr%export_cgrid_fields) then
+    call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_uc"    , "will provide")
+    call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_vc"    , "will provide")
+  endif
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdx"    , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdy"    , "will provide")
+  if (ocean_internalstate%ptr%export_cgrid_fields) then
+    call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdxc" , "will provide")
+    call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdyc" , "will provide")
+  endif
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "Fioo_q"     , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_bldepth" , "will provide")
   if (cesm_coupled .and. use_MARBL) then
@@ -1108,6 +1129,22 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
   Ice_ocean_boundary => ocean_internalstate%ptr%ice_ocean_boundary_type_ptr
   ocean_public       => ocean_internalstate%ptr%ocean_public_type_ptr
   ocean_state        => ocean_internalstate%ptr%ocean_state_type_ptr
+
+  if (ocean_internalstate%ptr%export_cgrid_fields) then
+    if (.not. NUOPC_IsConnected(exportState, fieldName='So_uc') .or. &
+        .not. NUOPC_IsConnected(exportState, fieldName='So_vc')) then
+      call ESMF_LogSetError(ESMF_RC_ARG_BAD, msg=subname//' grid_ocn = C requires both So_uc and So_vc connections', &
+          line=__LINE__, file=u_FILE_u, rcToReturn=rc)
+      return
+    endif
+    if (.not. NUOPC_IsConnected(exportState, fieldName='So_dhdxc') .or. &
+        .not. NUOPC_IsConnected(exportState, fieldName='So_dhdyc')) then
+      call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+          msg=subname//' grid_ocn = C requires both So_dhdxc and So_dhdyc connections', &
+          line=__LINE__, file=u_FILE_u, rcToReturn=rc)
+      return
+    endif
+  endif
 
   !----------------------------------------------------------------------------
   ! Get mpi information
@@ -1744,7 +1781,8 @@ subroutine DataInitialize(gcomp, rc)
   ocean_state        => ocean_internalstate%ptr%ocean_state_type_ptr
   call get_ocean_grid(ocean_state, ocean_grid)
 
-  call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc=rc)
+  call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, &
+      ocean_internalstate%ptr%export_cgrid_fields, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   call ESMF_StateGet(exportState, itemCount=fieldCount, rc=rc)
@@ -1999,7 +2037,8 @@ subroutine ModelAdvance(gcomp, rc)
     ! Export Data
     !---------------
 
-    call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc=rc)
+    call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, &
+        ocean_internalstate%ptr%export_cgrid_fields, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
     if (dbug > 0) then
