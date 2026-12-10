@@ -1049,8 +1049,15 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS, sfc
         du_ice = forces%ice_u_h(i,j) - 0.5 * (sfc_state%u(I-1,j) + sfc_state%u(I,j))
         dv_ice = forces%ice_v_h(i,j) - 0.5 * (sfc_state%v(i,J-1) + sfc_state%v(i,J))
         ice_drag = US%L_to_Z * CS%Rho0 * forces%ice_cdn_h(i,j) * sqrt(du_ice**2 + dv_ice**2)
-        taux_tot = 0.5 * (forces%taux(I-1,j) + forces%taux(I,j)) + ice_drag * du_ice
-        tauy_tot = 0.5 * (forces%tauy(i,J-1) + forces%tauy(i,J)) + ice_drag * dv_ice
+        ! Use the wind stress on its input grid where it is at h points, rather than re-averaging
+        ! the velocity-point stresses, so that ustar matches its open-water value when there is no ice.
+        if (wind_stagger == AGRID) then
+          taux_tot = taux_at_h(i,j) + ice_drag * du_ice
+          tauy_tot = tauy_at_h(i,j) + ice_drag * dv_ice
+        else
+          taux_tot = 0.5 * (forces%taux(I-1,j) + forces%taux(I,j)) + ice_drag * du_ice
+          tauy_tot = 0.5 * (forces%tauy(i,J-1) + forces%tauy(i,J)) + ice_drag * dv_ice
+        endif
         gustiness = CS%gust_const
         if (CS%read_gust_2d) gustiness = CS%gust(i,j)
         tau_mag = sqrt(taux_tot**2 + tauy_tot**2)
