@@ -94,6 +94,7 @@ use MOM_tidal_forcing, only : tidal_forcing_init, tidal_forcing_end, tidal_forci
 use MOM_self_attr_load, only : SAL_init, SAL_end, SAL_CS
 use MOM_unit_scaling,  only : unit_scale_type
 use MOM_vert_friction, only : vertvisc, vertvisc_coef, vertvisc_init, vertvisc_CS
+use MOM_vert_friction, only : vertvisc_ice_drag_coef
 use MOM_verticalGrid, only : verticalGrid_type, get_thickness_units
 use MOM_verticalGrid, only : get_flux_units, get_tr_flux_units
 use MOM_wave_interface, only: wave_parameters_CS
@@ -356,6 +357,8 @@ subroutine step_MOM_dyn_unsplit(u, v, h, tv, visc, Time_local, dt, forces, &
   dt_visc = dt ; if (CS%dt_visc_bug) dt_visc = 0.5*dt
   call set_viscous_ML(u, v, h_av, tv, forces, visc, dt_visc, G, GV, US, CS%set_visc_CSp)
   call disable_averaging(CS%diag)
+  ! Set the implicit ice-ocean drag coefficients from the start-of-step velocities.
+  call vertvisc_ice_drag_coef(u, v, forces, G, GV, US, CS%vertvisc_CSp)
 
   dt_visc = dt_pred ; if (CS%dt_visc_bug) dt_visc = 0.5*dt
   call thickness_to_dz(h_av, tv, dz, G, GV, US, halo_size=1)

@@ -76,7 +76,7 @@ use MOM_unit_scaling,          only : unit_scale_type
 use MOM_vert_friction,         only : vertvisc, vertvisc_coef, vertvisc_remnant
 use MOM_vert_friction,         only : vertvisc_init, vertvisc_end, vertvisc_CS
 use MOM_vert_friction,         only : updateCFLtruncationValue, vertFPmix
-use MOM_vert_friction,         only : vertvisc_ice_stress_bt, vertvisc_ice_drag_coef
+use MOM_vert_friction,         only : vertvisc_ice_drag_coef
 use MOM_verticalGrid,          only : verticalGrid_type, get_thickness_units
 use MOM_verticalGrid,          only : get_flux_units, get_tr_flux_units
 use MOM_wave_interface,        only : wave_parameters_CS, Stokes_PGF
@@ -415,6 +415,7 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
   real :: dt_pred   ! The time step for the predictor part of the baroclinic time stepping [T ~> s].
   real :: Idt_bc    ! Inverse of the baroclinic timestep [T-1 ~> s-1]
   logical :: dyn_p_surf
+  logical :: ice_drag         ! If true, the implicit ice-ocean drag is active.
   logical :: debug_redundant  ! If true, check redundant values on PE boundaries when debugging
   logical :: BT_cont_BT_thick ! If true, use the BT_cont_type to estimate the
                               ! relative weightings of the layers in calculating
@@ -458,8 +459,13 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
     endif
   endif
 
-  ! Set the implicit ice-ocean drag coefficients from the start-of-step velocities.
-  call vertvisc_ice_drag_coef(u_inst, v_inst, forces, G, GV, US, CS%vertvisc_CSp)
+  ! Set the implicit ice-ocean drag coefficients from the start-of-step velocities, and the
+  ! ice-velocity part of the ice-ocean stress that forces the barotropic solver.
+  call vertvisc_ice_drag_coef(u_inst, v_inst, forces, G, GV, US, CS%vertvisc_CSp, &
+                              CS%taux_ice_bt, CS%tauy_ice_bt, active=ice_drag)
+  if (ice_drag) then
+    taux_ice => CS%taux_ice_bt ; tauy_ice => CS%tauy_ice_bt
+  endif
 
   dyn_p_surf = associated(p_surf_begin) .and. associated(p_surf_end)
   if (dyn_p_surf) then
@@ -630,10 +636,6 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
   call thickness_to_dz(h, tv, dz, G, GV, US, halo_size=1)
   call vertvisc_coef(up, vp, h, dz, forces, visc, tv, dt, G, GV, US, CS%vertvisc_CSp, CS%OBC, VarMix)
   call vertvisc_remnant(visc, CS%visc_rem_u, CS%visc_rem_v, dt, G, GV, US, CS%vertvisc_CSp)
-  ! The ice-velocity part of the implicit ice-ocean stress forces the barotropic solver.
-  if (vertvisc_ice_stress_bt(CS%vertvisc_CSp, G, GV, CS%taux_ice_bt, CS%tauy_ice_bt)) then
-    taux_ice => CS%taux_ice_bt ; tauy_ice => CS%tauy_ice_bt
-  endif
   call cpu_clock_end(id_clock_vertvisc)
   if (showCallTree) call callTree_wayPoint("done with vertvisc_coef (step_MOM_dyn_split_RK2)")
 
@@ -794,10 +796,6 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
     call vertvisc_remnant(visc, CS%visc_rem_u, CS%visc_rem_v, dt_pred, G, GV, US, CS%vertvisc_CSp)
   else
     call vertvisc_remnant(visc, CS%visc_rem_u, CS%visc_rem_v, dt, G, GV, US, CS%vertvisc_CSp)
-  endif
-  ! Update the ice-velocity part of the implicit ice-ocean stress to match visc_rem.
-  if (vertvisc_ice_stress_bt(CS%vertvisc_CSp, G, GV, CS%taux_ice_bt, CS%tauy_ice_bt)) then
-    taux_ice => CS%taux_ice_bt ; tauy_ice => CS%tauy_ice_bt
   endif
   call cpu_clock_end(id_clock_vertvisc)
 
