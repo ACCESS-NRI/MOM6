@@ -194,6 +194,32 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
     enddo
   enddo
 
+  if (allocated(ice_ocean_boundary%ice_u_flux_at_u)) then
+    ! Rotate and area-correct the centre ice term exactly as the total stress.
+    call state_getimport(importState, 'Fioi_taux', isc, iec, jsc, jec, taux, &
+         areacor=med2mod_areacor, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'Fioi_tauy', isc, iec, jsc, jec, tauy, &
+         areacor=med2mod_areacor, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    do j = jsc, jec
+      jg = j + ocean_grid%jsc - jsc
+      do i = isc, iec
+        ig = i + ocean_grid%isc - isc
+        ice_ocean_boundary%ice_u_flux_at_h(i,j) = ocean_grid%cos_rot(ig,jg)*taux(i,j) &
+             - ocean_grid%sin_rot(ig,jg)*tauy(i,j)
+        ice_ocean_boundary%ice_v_flux_at_h(i,j) = ocean_grid%cos_rot(ig,jg)*tauy(i,j) &
+             + ocean_grid%sin_rot(ig,jg)*taux(i,j)
+      enddo
+    enddo
+
+    ! Native ice stresses are aligned with the local grid and use the same face areas.
+    call state_getimport(importState, 'Fioi_tauxc', isc, iec, jsc, jec, ice_ocean_boundary%ice_u_flux_at_u, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'Fioi_tauyc', isc, iec, jsc, jec, ice_ocean_boundary%ice_v_flux_at_v, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  endif
+
   deallocate(taux, tauy)
 
   !----

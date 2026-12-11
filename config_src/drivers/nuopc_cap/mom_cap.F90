@@ -180,6 +180,8 @@ type(is_restart_fh_type) :: restartfh_info     ! For flexible restarts in UFS
 character(len=8)  :: restart_mode = 'alarms'
 character(len=16) :: inst_suffix = ''
 logical           :: pointer_date = .true. ! append date to rpointer
+character(len=10), parameter :: ice_stress_fields(4) = &
+    [character(len=10) :: 'Fioi_taux', 'Fioi_tauy', 'Fioi_tauxc', 'Fioi_tauyc']
 real(8) :: timere
 integer :: localPet = -1
 
@@ -498,6 +500,7 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
   character(len=40)                      :: wave_method ! Wave coupling method.
   logical                                :: use_MARBL  ! If true, MARBL tracers are being used.
   logical                                :: use_srunoff ! If true, couple submarine melt (Foxx_rofs).
+  logical                                :: ice_ocn_stress_cgrid ! Couple the ice reaction at u/v faces.
   integer                                :: userRc
   integer                                :: localPeCount
   integer                                :: iostat
@@ -797,6 +800,19 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
       call MOM_error(FATAL, u_FILE_u//subname//' grid_ocn = C requires OCEAN_SURFACE_STAGGER = C')
   endif
 
+  ! Optional stress exchange shared with CICE and CMEPS through ALLCOMP_attributes.
+  ice_ocn_stress_cgrid = .false.
+  call NUOPC_CompAttributeGet(gcomp, name='ice_ocn_stress_cgrid', value=cvalue, &
+      isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) then
+    read(cvalue, *, iostat=iostat) ice_ocn_stress_cgrid
+    if (iostat /= 0) call MOM_error(FATAL, u_FILE_u//subname// &
+        ' ice_ocn_stress_cgrid must be a logical value, got '//trim(cvalue))
+  endif
+  if (ice_ocn_stress_cgrid .and. .not. cesm_coupled) &
+    call MOM_error(FATAL, u_FILE_u//subname//' ice_ocn_stress_cgrid requires the CESM coupling path')
+
   call ocean_model_init_sfc(ocean_state, ocean_public)
 
   call get_domain_extent(ocean_public%domain, isc, iec, jsc, jec)
@@ -827,6 +843,13 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
 
   if (use_srunoff) &
     allocate(Ice_ocean_boundary% srunoff (isc:iec,jsc:jec), source=0.0)
+
+  if (ice_ocn_stress_cgrid) then
+    allocate(Ice_ocean_boundary%ice_u_flux_at_h(isc:iec,jsc:jec), &
+             Ice_ocean_boundary%ice_v_flux_at_h(isc:iec,jsc:jec), &
+             Ice_ocean_boundary%ice_u_flux_at_u(isc:iec,jsc:jec), &
+             Ice_ocean_boundary%ice_v_flux_at_v(isc:iec,jsc:jec), source=0.0)
+  endif
 
   ! Allocate memory for fields coming from multiple ice categories
   if (Ice_ocean_boundary%ice_ncat > 0) &
@@ -899,6 +922,11 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Fioi_salt"      , "will provide") ! from ice
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Foxx_taux"      , "will provide")
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Foxx_tauy"      , "will provide")
+  if (ice_ocn_stress_cgrid) then
+    do n = 1, size(ice_stress_fields)
+      call fld_list_add(fldsToOcn_num, fldsToOcn, trim(ice_stress_fields(n)), "will provide")
+    enddo
+  endif
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Foxx_sen"       , "will provide")
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Foxx_evap"      , "will provide")
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Foxx_lwnet"     , "will provide")
@@ -1129,6 +1157,24 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
   Ice_ocean_boundary => ocean_internalstate%ptr%ice_ocean_boundary_type_ptr
   ocean_public       => ocean_internalstate%ptr%ocean_public_type_ptr
   ocean_state        => ocean_internalstate%ptr%ocean_state_type_ptr
+
+  if (allocated(Ice_ocean_boundary%ice_u_flux_at_u)) then
+    if (.not. NUOPC_IsConnected(importState, fieldName='Foxx_taux') .or. &
+        .not. NUOPC_IsConnected(importState, fieldName='Foxx_tauy')) then
+      call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+          msg=subname//' ice_ocn_stress_cgrid requires both Foxx_taux and Foxx_tauy', &
+          line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    endif
+    do n = 1, size(ice_stress_fields)
+      if (.not. NUOPC_IsConnected(importState, fieldName=trim(ice_stress_fields(n)))) then
+        call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+            msg=subname//' ice_ocn_stress_cgrid requires '//trim(ice_stress_fields(n)), &
+            line=__LINE__, file=__FILE__, rcToReturn=rc)
+        return
+      endif
+    enddo
+  endif
 
   if (ocean_internalstate%ptr%export_cgrid_fields) then
     if (.not. NUOPC_IsConnected(exportState, fieldName='So_uc') .or. &

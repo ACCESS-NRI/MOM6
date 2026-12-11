@@ -178,6 +178,10 @@ type, public :: ice_ocean_boundary_type
   real, pointer, dimension(:,:) :: frunoff_glc       =>NULL() !< frozen glc runoff via rof [km m-2 s-1]
   real, pointer, dimension(:,:) :: u_flux            =>NULL() !< i-direction wind stress [Pa]
   real, pointer, dimension(:,:) :: v_flux            =>NULL() !< j-direction wind stress [Pa]
+  real, allocatable :: ice_u_flux_at_h(:,:) !< i-component of weighted centre ice stress [Pa]
+  real, allocatable :: ice_v_flux_at_h(:,:) !< j-component of weighted centre ice stress [Pa]
+  real, allocatable :: ice_u_flux_at_u(:,:) !< Ice reaction stress at the east face [Pa]
+  real, allocatable :: ice_v_flux_at_v(:,:) !< Ice reaction stress at the north face [Pa]
   real, pointer, dimension(:,:) :: t_flux            =>NULL() !< sensible heat flux [W m-2]
   real, pointer, dimension(:,:) :: q_flux            =>NULL() !< specific humidity flux [km m-2 s-1]
   real, pointer, dimension(:,:) :: salt_flux         =>NULL() !< salt flux [km m-2 s-1]
@@ -789,6 +793,9 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   real :: mass_ice      !< mass of sea ice at a face [R Z ~> kg m-2]
   real :: mass_eff      !< effective mass of sea ice for rigidity [R Z ~> kg m-2]
 
+  real :: wet_fraction  !< Sum of the two adjacent wet fractions [nondim]
+  logical :: use_face_ice_stress !< Apply ice stress directly at u/v velocity faces.
+
   integer :: wind_stagger  !< AGRID, BGRID_NE, or CGRID_NE (integers from MOM_domains)
   integer :: i, j, is, ie, js, je, Isq, Ieq, Jsq, Jeq, i0, j0, istk
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, isr, ier, jsr, jer
@@ -879,6 +886,10 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   wind_stagger = CS%wind_stagger
 #endif
 
+  use_face_ice_stress = allocated(IOB%ice_u_flux_at_u)
+  if (use_face_ice_stress .and. wind_stagger /= AGRID) call MOM_error(FATAL, &
+      'mom_surface_forcing_nuopc.F90: convert_IOB_to_forces: face ice stress requires A-grid total stress')
+
   if (wind_stagger == BGRID_NE) then
     ! This is necessary to fill in the halo points.
     taux_at_q(:,:) = 0.0 ; tauy_at_q(:,:) = 0.0
@@ -954,23 +965,25 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
     enddo ; enddo
     call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
   elseif (wind_stagger == AGRID) then
-    call pass_vector(taux_at_h, tauy_at_h, G%Domain, To_All+Omit_Corners, stagger=AGRID, halo=1)
+    if (.not. use_face_ice_stress) then
+      call pass_vector(taux_at_h, tauy_at_h, G%Domain, To_All+Omit_Corners, stagger=AGRID, halo=1)
 
-    do j=js,je ; do I=Isq,Ieq
-      forces%taux(I,j) = 0.0
-      if ((G%mask2dT(i,j) + G%mask2dT(i+1,j)) > 0.0) &
-        forces%taux(I,j) = (G%mask2dT(i,j)*taux_at_h(i,j) + &
-                            G%mask2dT(i+1,j)*taux_at_h(i+1,j)) / &
-                           (G%mask2dT(i,j) + G%mask2dT(i+1,j))
-    enddo ; enddo
+      do j=js,je ; do I=Isq,Ieq
+        forces%taux(I,j) = 0.0
+        if ((G%mask2dT(i,j) + G%mask2dT(i+1,j)) > 0.0) &
+          forces%taux(I,j) = (G%mask2dT(i,j)*taux_at_h(i,j) + &
+                              G%mask2dT(i+1,j)*taux_at_h(i+1,j)) / &
+                             (G%mask2dT(i,j) + G%mask2dT(i+1,j))
+      enddo ; enddo
 
-    do J=Jsq,Jeq ; do i=is,ie
-      forces%tauy(i,J) = 0.0
-      if ((G%mask2dT(i,j) + G%mask2dT(i,j+1)) > 0.0) &
-        forces%tauy(i,J) = (G%mask2dT(i,j)*tauy_at_h(i,j) + &
-                            G%mask2dT(i,J+1)*tauy_at_h(i,j+1)) / &
-                           (G%mask2dT(i,j) + G%mask2dT(i,j+1))
-    enddo ; enddo
+      do J=Jsq,Jeq ; do i=is,ie
+        forces%tauy(i,J) = 0.0
+        if ((G%mask2dT(i,j) + G%mask2dT(i,j+1)) > 0.0) &
+          forces%tauy(i,J) = (G%mask2dT(i,j)*tauy_at_h(i,j) + &
+                              G%mask2dT(i,J+1)*tauy_at_h(i,j+1)) / &
+                             (G%mask2dT(i,j) + G%mask2dT(i,j+1))
+      enddo ; enddo
+    endif
 
     do j=js,je ; do i=is,ie
       gustiness = CS%gust_const
@@ -980,6 +993,38 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
                                sqrt((taux_at_h(i,j)**2) + (tauy_at_h(i,j)**2)))
       forces%omega_w2x(i,j) = atan2(tauy_at_h(i,j), taux_at_h(i,j))
     enddo ; enddo
+
+    if (use_face_ice_stress) then
+      ! The centre diagnostics used the total stress above. Reuse the work arrays for open water.
+      do j=js,je ; do i=is,ie
+        taux_at_h(i,j) = (IOB%u_flux(i-i0,j-j0) - IOB%ice_u_flux_at_h(i-i0,j-j0)) * stress_conversion
+        tauy_at_h(i,j) = (IOB%v_flux(i-i0,j-j0) - IOB%ice_v_flux_at_h(i-i0,j-j0)) * stress_conversion
+        forces%taux(I,j) = IOB%ice_u_flux_at_u(i-i0,j-j0) * stress_conversion
+        forces%tauy(i,J) = IOB%ice_v_flux_at_v(i-i0,j-j0) * stress_conversion
+      enddo ; enddo
+      call pass_vector(taux_at_h, tauy_at_h, G%Domain, To_All+Omit_Corners, stagger=AGRID, halo=1)
+      if (G%symmetric) call fill_symmetric_edges(forces%taux, forces%tauy, G%Domain)
+
+      ! Interpolate open-water stress, then add the ice reaction at each face.
+      do j=js,je ; do I=Isq,Ieq
+        wet_fraction = G%mask2dT(i,j) + G%mask2dT(i+1,j)
+        if (wet_fraction > 0.0) then
+          forces%taux(I,j) = ((G%mask2dT(i,j)*taux_at_h(i,j) + G%mask2dT(i+1,j)*taux_at_h(i+1,j)) / &
+                               wet_fraction) + G%mask2dCu(I,j)*forces%taux(I,j)
+        else
+          forces%taux(I,j) = 0.0
+        endif
+      enddo ; enddo
+      do J=Jsq,Jeq ; do i=is,ie
+        wet_fraction = G%mask2dT(i,j) + G%mask2dT(i,j+1)
+        if (wet_fraction > 0.0) then
+          forces%tauy(i,J) = ((G%mask2dT(i,j)*tauy_at_h(i,j) + G%mask2dT(i,j+1)*tauy_at_h(i,j+1)) / &
+                               wet_fraction) + G%mask2dCv(i,J)*forces%tauy(i,J)
+        else
+          forces%tauy(i,J) = 0.0
+        endif
+      enddo ; enddo
+    endif
     call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
   else ! C-grid wind stresses.
     if (G%symmetric) &
