@@ -1225,7 +1225,10 @@ subroutine depress_surface(h, G, GV, US, param_file, tv, just_read, z_top_shelf)
   endif
 
   ! Convert thicknesses to interface heights.
+  !$omp target update from(h)
+  !$omp target enter data map(alloc: eta)
   call find_eta(h, tv, G, GV, US, eta, dZref=G%Z_ref)
+  !$omp target exit data map(from: eta)
 
   do j=js,je ; do i=is,ie ; if (G%mask2dT(i,j) > 0.0) then
 !    if (eta_sfc(i,j) < eta(i,j,nz+1)) then
@@ -1407,7 +1410,10 @@ subroutine calc_sfc_displacement(PF, G, GV, US, mass_shelf, tv, h)
   max_iter = 1e3
   call MOM_mesg("Started calculating initial interface position under ice shelf ")
   ! Convert thicknesses to interface heights.
+  !$omp target update to(h)
+  !$omp target enter data map(alloc: eta)
   call find_eta(h, tv, G, GV, US, eta, dZref=G%Z_ref)
+  !$omp target exit data map(from: eta)
   do j=js,je ; do i=is,ie
     iter = 1
     z_top_shelf(i,j) = 0.0
@@ -2925,8 +2931,11 @@ subroutine MOM_temp_salt_initialize_from_Z(h, tv, depth_tot, G, GV, US, PF, just
 
       call regridding_preadjust_reqs(regridCS, do_conv_adj, ignore)
       if (do_conv_adj) call convective_adjustment(G, GV_loc, h1, tv_loc)
+      ! h is current on the host, but the regridding uses its device copy if it is mapped.
+      !$omp target update to(h)
       call regridding_main( remapCS, regridCS, G, GV_loc, US, h1, tv_loc, h, dz_interface, &
                             frac_shelf_h=frac_shelf_h )
+      !$omp target update from(h)
 
       deallocate( dz_interface )
 

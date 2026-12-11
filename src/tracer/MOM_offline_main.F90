@@ -240,6 +240,7 @@ subroutine offline_advection_ale(fluxes, Time_start, time_interval, G, GV, US, C
   real    :: Inum_iter    ! The inverse of the number of iterations [nondim]
   character(len=256) :: mesg  ! The text of an error message
   integer :: i, j, k, is, ie, js, je, isd, ied, jsd, jed, nz
+  !$ integer :: m
   integer :: IsdB, IedB, JsdB, JedB
   logical :: x_before_y
   real :: evap_CFL_limit  ! Limit on the fraction of the water that can be fluxed out of the
@@ -361,11 +362,18 @@ subroutine offline_advection_ale(fluxes, Time_start, time_interval, G, GV, US, C
       ! that would be needed to support remapping its output.
       ! call diag_update_remap_grids(CS%diag, alt_h=h_new)
 
+      ! The tracers are current on the host, but the remapping uses their device copies if they are mapped.
+      !$ do m=1,CS%tracer_Reg%ntr
+        !$omp target update to(CS%tracer_Reg%Tr(m)%t)
+      !$ enddo
       call ALE_regrid(G, GV, US, h_new, h_post_remap, dzRegrid, CS%tv, CS%ALE_CSp)
 
       ! Remap all variables from the old grid h_new onto the new grid h_post_remap
       call ALE_remap_tracers(CS%ALE_CSp, G, GV, h_new, h_post_remap, CS%tracer_Reg, &
                              CS%debug, dt=CS%dt_offline)
+      !$ do m=1,CS%tracer_Reg%ntr
+        !$omp target update from(CS%tracer_Reg%Tr(m)%t)
+      !$ enddo
       if (allocated(CS%tv%SpV_avg)) CS%tv%valid_SpV_halo = -1   ! Record that SpV_avg is no longer valid.
 
       do k=1,nz ; do j=js-1,je+1 ; do i=is-1,ie+1
@@ -795,12 +803,26 @@ subroutine offline_fw_fluxes_into_ocean(G, GV, CS, fluxes, h, in_flux_optional)
     call hchksum(h, "h before fluxes into ocean", G%HI, unscale=GV%H_to_MKS)
     call MOM_tracer_chkinv("Before fluxes into ocean", G, GV, h, CS%tracer_reg)
   endif
+  !   h and the freshwater fluxes may have been changed on the host since they were last on the
+  ! device, so they are updated explicitly in case they are already present there.
+  !$omp target enter data map(to: h, fluxes)
+  !$omp target enter data if(associated(fluxes%netMassIn)) map(to: fluxes%netMassIn)
+  !$omp target enter data if(associated(fluxes%netMassOut)) map(to: fluxes%netMassOut)
+  !$omp target update to(h)
+  !$omp target update if(associated(fluxes%netMassIn)) to(fluxes%netMassIn)
+  !$omp target update if(associated(fluxes%netMassOut)) to(fluxes%netMassOut)
   do m = 1,CS%tracer_reg%ntr
     ! Layer thicknesses should only be updated after the last tracer is finished
     update_h = ( m == CS%tracer_reg%ntr )
+    !$omp target enter data map(to: CS%tracer_reg%tr(m)%t)
     call applyTracerBoundaryFluxesInOut(G, GV, CS%tracer_reg%tr(m)%t, CS%dt_offline, fluxes, h, &
                                         CS%evap_CFL_limit, CS%minimum_forcing_depth, update_h_opt=update_h)
+    !$omp target exit data map(from: CS%tracer_reg%tr(m)%t)
   enddo
+  !$omp target update from(h)
+  !$omp target exit data if(associated(fluxes%netMassOut)) map(release: fluxes%netMassOut)
+  !$omp target exit data if(associated(fluxes%netMassIn)) map(release: fluxes%netMassIn)
+  !$omp target exit data map(release: h, fluxes)
   if (CS%debug) then
     call hchksum(h, "h after fluxes into ocean", G%HI, unscale=GV%H_to_MKS)
     call MOM_tracer_chkinv("After fluxes into ocean", G, GV, h, CS%tracer_reg)
@@ -834,12 +856,26 @@ subroutine offline_fw_fluxes_out_ocean(G, GV, CS, fluxes, h, out_flux_optional)
     call hchksum(h, "h before fluxes out of ocean", G%HI, unscale=GV%H_to_MKS)
     call MOM_tracer_chkinv("Before fluxes out of ocean", G, GV, h, CS%tracer_reg)
   endif
+  !   h and the freshwater fluxes may have been changed on the host since they were last on the
+  ! device, so they are updated explicitly in case they are already present there.
+  !$omp target enter data map(to: h, fluxes)
+  !$omp target enter data if(associated(fluxes%netMassIn)) map(to: fluxes%netMassIn)
+  !$omp target enter data if(associated(fluxes%netMassOut)) map(to: fluxes%netMassOut)
+  !$omp target update to(h)
+  !$omp target update if(associated(fluxes%netMassIn)) to(fluxes%netMassIn)
+  !$omp target update if(associated(fluxes%netMassOut)) to(fluxes%netMassOut)
   do m = 1, CS%tracer_reg%ntr
     ! Layer thicknesses should only be updated after the last tracer is finished
     update_h = ( m == CS%tracer_reg%ntr )
+    !$omp target enter data map(to: CS%tracer_reg%tr(m)%t)
     call applyTracerBoundaryFluxesInOut(G, GV, CS%tracer_reg%tr(m)%t, CS%dt_offline, fluxes, h, &
                                         CS%evap_CFL_limit, CS%minimum_forcing_depth, update_h_opt = update_h)
+    !$omp target exit data map(from: CS%tracer_reg%tr(m)%t)
   enddo
+  !$omp target update from(h)
+  !$omp target exit data if(associated(fluxes%netMassOut)) map(release: fluxes%netMassOut)
+  !$omp target exit data if(associated(fluxes%netMassIn)) map(release: fluxes%netMassIn)
+  !$omp target exit data map(release: h, fluxes)
   if (CS%debug) then
     call hchksum(h, "h after fluxes out of ocean", G%HI, unscale=GV%H_to_MKS)
     call MOM_tracer_chkinv("Before fluxes out of ocean", G, GV, h, CS%tracer_reg)
