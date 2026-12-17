@@ -322,31 +322,37 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   endif
 
   ! Find the layer thicknesses in [Z ~> m] that can be used to determine interface heights
+  !$omp target enter data map(alloc: dz_lay, eta) if ((CS%id_e > 0) .or. (CS%id_e_D > 0))
   if ((CS%id_e > 0) .or. (CS%id_e_D > 0) .or. &
       ((CS%id_thkcello>0 .or. CS%id_volcello>0) .and. (CS%accurate_thick_cello))) &
     call find_dz_for_eta(h, tv, G, GV, US, dz_lay)
 
   if ((CS%id_e > 0) .or. (CS%id_e_D > 0)) then
     ! Find the interface heights, relative a reference height or to the bottom [Z ~> m]
-    do j=js,je ; do i=is,ie ; eta(i,j,nz+1) = -(G%bathyT(i,j) + G%Z_ref) ; enddo ; enddo
-    do k=nz,1,-1 ; do j=js,je ; do i=is,ie
-      eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je)
+      do concurrent (i=is:ie) ; eta(i,j,nz+1) = -(G%bathyT(i,j) + G%Z_ref) ; enddo
+      do k=nz,1,-1 ; do concurrent (i=is:ie)
+        eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
+      enddo ; enddo
+    enddo
+    !$omp target update from(eta) if (CS%id_e > 0)
     if (CS%id_e > 0) call post_data(CS%id_e, eta, CS%diag)
 
     if (CS%id_e_D > 0) then
       ! Find the interface heights, relative to the bottom [Z ~> m]
-      do k=1,nz+1 ; do j=js,je ; do i=is,ie
+      do concurrent (k=1:nz+1, j=js:je, i=is:ie)
         eta(i,j,k) = eta(i,j,k) + (G%bathyT(i,j) + G%Z_ref)
-      enddo ; enddo ; enddo
+      enddo
       ! This is more accurate but changes answers in the e_D diagnostic:
       ! do j=js,je ; do i=is,ie ; eta(i,j,nz+1) = 0.0 ; enddo ; enddo
       ! do k=nz,1,-1 ; do j=js,je ; do i=is,ie
       !   eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
       ! enddo ; enddo ; enddo
+      !$omp target update from(eta)
       call post_data(CS%id_e_D, eta, CS%diag)
     endif
   endif
+  !$omp target exit data map(delete: dz_lay, eta) if ((CS%id_e > 0) .or. (CS%id_e_D > 0))
 
   ! mass per area of grid cell (for Boussinesq, use Rho0)
   if (CS%id_masscello > 0) then
@@ -752,7 +758,12 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
 
   if ((CS%id_cg1>0) .or. (CS%id_Rd1>0) .or. (CS%id_cfl_cg1>0) .or. &
       (CS%id_cfl_cg1_x>0) .or. (CS%id_cfl_cg1_y>0)) then
+    ! wave_speed calculates cg1 on the device, so its inputs have to be resident there.
+    !$omp target enter data map(to: tv, tv%T, tv%S)
+    !$omp target enter data map(to: cg1)
     call wave_speed(h, tv, G, GV, US, cg1, CS%wave_speed)
+    !$omp target exit data map(release: tv%T, tv%S, tv)
+    !$omp target update from(cg1)
     if (CS%id_cg1>0) call post_data(CS%id_cg1, cg1, CS%diag)
     if (CS%id_Rd1>0) then
       !$OMP parallel do default(shared) private(f2_h,mag_beta)
@@ -789,20 +800,28 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
       enddo ; enddo
       call post_data(CS%id_cfl_cg1_y, CFL_cg1, CS%diag)
     endif
+    !$omp target exit data map(delete: cg1)
   endif
   if ((CS%id_cg_ebt>0) .or. (CS%id_Rd_ebt>0) .or. (CS%id_p_ebt>0)) then
+    ! wave_speed calculates cg1 on the device, so its inputs have to be resident there.
+    !$omp target enter data map(to: tv, tv%T, tv%S)
+    !$omp target enter data map(to: cg1)
     if (CS%id_p_ebt>0) then
       ! Here work_3d is used for the equivalent barotropic modal structure [nondim].
       work_3d(:,:,:) = 0.0
+      !$omp target enter data map(to: work_3d)
       call wave_speed(h, tv, G, GV, US, cg1, CS%wave_speed, use_ebt_mode=.true., &
                       mono_N2_column_fraction=CS%mono_N2_column_fraction, &
                       mono_N2_depth=CS%mono_N2_depth, modal_structure=work_3d)
+      !$omp target exit data map(from: work_3d)
       call post_data(CS%id_p_ebt, work_3d, CS%diag)
     else
       call wave_speed(h, tv, G, GV, US, cg1, CS%wave_speed, use_ebt_mode=.true., &
                       mono_N2_column_fraction=CS%mono_N2_column_fraction, &
                       mono_N2_depth=CS%mono_N2_depth)
     endif
+    !$omp target exit data map(release: tv%T, tv%S, tv)
+    !$omp target update from(cg1)
     if (CS%id_cg_ebt>0) call post_data(CS%id_cg_ebt, cg1, CS%diag)
     if (CS%id_Rd_ebt>0) then
       !$OMP parallel do default(shared) private(f2_h,mag_beta)
@@ -821,6 +840,7 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
       enddo ; enddo
       call post_data(CS%id_Rd_ebt, Rd1, CS%diag)
     endif
+    !$omp target exit data map(delete: cg1)
   endif
 
 end subroutine calculate_diagnostic_fields
@@ -961,7 +981,10 @@ subroutine calculate_vertical_integrals(h, tv, p_surf, G, GV, US, CS)
   endif
 
   if (CS%id_col_ht > 0) then
+    !$omp target update to(h)
+    !$omp target enter data map(alloc: z_top)
     call find_eta(h, tv, G, GV, US, z_top)
+    !$omp target exit data map(from: z_top)
     do j=js,je ; do i=is,ie
       z_bot(i,j) = z_top(i,j) + G%bathyT(i,j)
     enddo ; enddo
@@ -1813,6 +1836,10 @@ subroutine post_transport_diagnostics(G, GV, US, uhtr, vhtr, h, IDs, diag_pre_dy
   call diag_save_grids(diag)
   call diag_copy_storage_to_diag(diag, diag_pre_dyn)
 
+  !$omp target update from(uhtr) if (any([IDs%id_umo_2d, IDs%id_umo, IDs%id_uhtr] > 0))
+  !$omp target update from(vhtr) if (any([IDs%id_vmo_2d, IDs%id_vmo, IDs%id_vhtr] > 0))
+  !$omp target update from(h) if (IDs%id_dynamics_h_tendency > 0)
+
   if (IDs%id_umo_2d > 0) then
     umo2d(:,:) = 0.0
     do k=1,nz ; do j=js,je ; do I=is-1,ie
@@ -2272,7 +2299,7 @@ subroutine MOM_diagnostics_init(MIS, ADp, CDp, Time, G, GV, US, param_file, diag
   if ((CS%id_cg1>0) .or. (CS%id_Rd1>0) .or. (CS%id_cfl_cg1>0) .or. &
       (CS%id_cfl_cg1_x>0) .or. (CS%id_cfl_cg1_y>0) .or. &
       (CS%id_cg_ebt>0) .or. (CS%id_Rd_ebt>0) .or. (CS%id_p_ebt>0)) then
-    call wave_speed_init(CS%wave_speed, GV, remap_answer_date=remap_answer_date, &
+    call wave_speed_init(CS%wave_speed, GV, param_file, remap_answer_date=remap_answer_date, &
                          better_speed_est=better_speed_est, min_speed=wave_speed_min, &
                          wave_speed_tol=wave_speed_tol, om4_remap_via_sub_cells=om4_remap_via_sub_cells)
   endif
