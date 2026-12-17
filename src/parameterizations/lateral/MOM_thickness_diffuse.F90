@@ -562,10 +562,9 @@ subroutine thickness_diffuse(h, uhtr, vhtr, tv, dt, G, GV, US, MEKE, VarMix, CDp
 
   if (VarMix%use_variable_mixing) then
     if (allocated(MEKE%Rd_dx_h) .and. allocated(VarMix%Rd_dx_h)) then
-      !$omp target update from (VarMix%Rd_dx_h)
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         MEKE%Rd_dx_h(i,j) = VarMix%Rd_dx_h(i,j)
-      enddo ; enddo
+      enddo
     endif
   endif
 

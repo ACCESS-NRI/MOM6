@@ -361,9 +361,8 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
       CS%Rd_dx_h(i,j) = CS%cg1(i,j) / &
             (sqrt(CS%f2_dx2_h(i,j) + CS%cg1(i,j)*CS%beta_dx2_h(i,j)))
     enddo
-    ! The host copy of Rd_dx_h is copied to MEKE%Rd_dx_h in thickness_diffuse and then read by MEKE.
-    !$omp target update from(CS%Rd_dx_h)
     if (query_averaging_enabled(CS%diag)) then
+      !$omp target update from(CS%Rd_dx_h) if (CS%id_Rd_dx > 0)
       if (CS%id_Rd_dx > 0) call post_data(CS%id_Rd_dx, CS%Rd_dx_h, CS%diag)
     endif
   endif

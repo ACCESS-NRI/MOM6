@@ -418,6 +418,7 @@ subroutine mixedlayer_restrat_OM4(h, uhtr, vhtr, tv, forces, dt, h_MLD, VarMix, 
   else
     res_upscale = .false.
   endif
+  !$omp target update from(VarMix%Rd_dx_h) if (res_upscale)
 
   p0(:) = 0.0
   EOSdom(:) = EOS_domain(G%HI, halo=1)

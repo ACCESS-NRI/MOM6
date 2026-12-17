@@ -289,14 +289,13 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
   !$omp target enter data map(alloc: src_adv, src_GM, src_mom_K4, src_btm_drag, src_mom_lp, src_mom_bh, tmp)
 
   ! These MEKE members are written on the host by other modules (hor_visc frictional-work
-  ! accumulation, thickness_diffuse and VarMix for Rd_dx_h and Kh_diff), so refresh the device copies.
+  ! accumulation and thickness_diffuse for Kh_diff), so refresh the device copies.
   ! MEKE%GM_src is deliberately not refreshed here: thickness_diffuse zeroes and accumulates it on the
   ! device, and its exit data map(from:) does not copy it back to the host because the device copy is
   ! still mapped by MEKE_init.  The host copy is therefore stale, and pushing it would erase the GM source.
   !$omp target update to(MEKE%mom_src) if(allocated(MEKE%mom_src))
   !$omp target update to(MEKE%mom_src_bh) if(allocated(MEKE%mom_src_bh))
   !$omp target update to(MEKE%GME_snk) if(allocated(MEKE%GME_snk))
-  !$omp target update to(MEKE%Rd_dx_h) if(allocated(MEKE%Rd_dx_h))
   !$omp target update to(MEKE%Kh_diff) if(allocated(MEKE%Kh_diff))
 
   select case(CS%eke_src)
@@ -414,7 +413,7 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
       ! bracketing and bisection search with open-ended while loops and STOP statements, and the
       ! debugIteration flag is carried from one column to the next, so the columns are not independent
       ! iterations and could not be a do concurrent loop without changing the algorithm.
-      !$omp target update from(drag_rate_visc, I_mass, depth_tot)
+      !$omp target update from(drag_rate_visc, I_mass, depth_tot, MEKE%Rd_dx_h)
       call MEKE_equilibrium(CS, MEKE, G, GV, US, SN_u, SN_v, drag_rate_visc, I_mass, depth_tot)
       CS%initialize = .false.
       !$omp target update to(MEKE%MEKE)
@@ -883,6 +882,7 @@ subroutine step_forward_MEKE(MEKE, h, SN_u, SN_v, visc, dt, G, GV, US, CS, hu, h
     ! ### depth_tot is only set in the EKE_PROG case, but MEKE_lengthScales reads it here (known issue).
     call pass_vector(u, v, G%Domain)
     call MEKE_lengthScales(CS, MEKE, G, GV, US, SN_u, SN_v, MEKE%MEKE, depth_tot, bottomFac2, barotrFac2, LmixScale)
+    !$omp target update from(MEKE%Rd_dx_h)
     call ML_MEKE_calculate_features(G, GV, US, CS, MEKE%Rd_dx_h, u, v, tv, h, dt, features_array)
     call predict_MEKE(G, US, CS, SIZE(h), Time, features_array, MEKE%MEKE)
     !$omp target update to(MEKE%MEKE)
