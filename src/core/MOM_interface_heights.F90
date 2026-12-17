@@ -81,9 +81,9 @@ subroutine find_dz_for_eta(h, tv, G, GV, US, dz_lay, halo_size)
     call MOM_error(FATAL,"find_dz_for_eta called with an overly large halo_size.")
 
   if (GV%Boussinesq) then
-    do k=1,nz ; do j=jsv,jev ; do i=isv,iev
+    do concurrent (k=1:nz, j=jsv:jev, i=isv:iev)
       dz_lay(i,j,K) = h(i,j,k)*GV%H_to_Z
-    enddo ; enddo ; enddo
+    enddo
   elseif (associated(tv%eqn_of_state)) then
     I_gEarth = 1.0 / GV%g_Earth
     !$OMP parallel do default(shared)
@@ -115,6 +115,8 @@ subroutine find_dz_for_eta(h, tv, G, GV, US, dz_lay, halo_size)
     !   dz_lay(i,j,K) = h(i,j,k) * SpV_lay_conv(k)
     ! enddo ; enddo ; enddo
   endif
+  ! The non-Boussinesq branches run on the host.
+  !$omp target update to(dz_lay) if (.not.GV%Boussinesq)
 
   ! To find eta, do the following:
   ! do j=jsv,jev ; do i=isv,iev ; eta(i,j,nz+1) = -(G%bathyT(i,j) + dZ_ref) ; enddo ; enddo

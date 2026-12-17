@@ -322,31 +322,37 @@ subroutine calculate_diagnostic_fields(u, v, h, uh, vh, tv, ADp, CDp, p_surf, &
   endif
 
   ! Find the layer thicknesses in [Z ~> m] that can be used to determine interface heights
+  !$omp target enter data map(alloc: dz_lay, eta) if ((CS%id_e > 0) .or. (CS%id_e_D > 0))
   if ((CS%id_e > 0) .or. (CS%id_e_D > 0) .or. &
       ((CS%id_thkcello>0 .or. CS%id_volcello>0) .and. (CS%accurate_thick_cello))) &
     call find_dz_for_eta(h, tv, G, GV, US, dz_lay)
 
   if ((CS%id_e > 0) .or. (CS%id_e_D > 0)) then
     ! Find the interface heights, relative a reference height or to the bottom [Z ~> m]
-    do j=js,je ; do i=is,ie ; eta(i,j,nz+1) = -(G%bathyT(i,j) + G%Z_ref) ; enddo ; enddo
-    do k=nz,1,-1 ; do j=js,je ; do i=is,ie
-      eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je)
+      do concurrent (i=is:ie) ; eta(i,j,nz+1) = -(G%bathyT(i,j) + G%Z_ref) ; enddo
+      do k=nz,1,-1 ; do concurrent (i=is:ie)
+        eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
+      enddo ; enddo
+    enddo
+    !$omp target update from(eta) if (CS%id_e > 0)
     if (CS%id_e > 0) call post_data(CS%id_e, eta, CS%diag)
 
     if (CS%id_e_D > 0) then
       ! Find the interface heights, relative to the bottom [Z ~> m]
-      do k=1,nz+1 ; do j=js,je ; do i=is,ie
+      do concurrent (k=1:nz+1, j=js:je, i=is:ie)
         eta(i,j,k) = eta(i,j,k) + (G%bathyT(i,j) + G%Z_ref)
-      enddo ; enddo ; enddo
+      enddo
       ! This is more accurate but changes answers in the e_D diagnostic:
       ! do j=js,je ; do i=is,ie ; eta(i,j,nz+1) = 0.0 ; enddo ; enddo
       ! do k=nz,1,-1 ; do j=js,je ; do i=is,ie
       !   eta(i,j,K) = eta(i,j,K+1) + dz_lay(i,j,K)
       ! enddo ; enddo ; enddo
+      !$omp target update from(eta)
       call post_data(CS%id_e_D, eta, CS%diag)
     endif
   endif
+  !$omp target exit data map(delete: dz_lay, eta) if ((CS%id_e > 0) .or. (CS%id_e_D > 0))
 
   ! mass per area of grid cell (for Boussinesq, use Rho0)
   if (CS%id_masscello > 0) then
