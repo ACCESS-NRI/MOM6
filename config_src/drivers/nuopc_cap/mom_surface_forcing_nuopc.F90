@@ -318,6 +318,22 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
   real :: sign_for_net_FW_bug !< Should be +1. but an old bug can be recovered by using -1.
   logical :: first_call       !< True on the first call for this forcing type, which allocates its
                               !! arrays and maps them to the device.
+  real :: W_m2_to_QRZ_T       !< A copy of US%W_m2_to_QRZ_T for use on the device [Q R Z m2 T-1 W-1 ~> 1]
+  real :: S_to_ppt            !< A copy of US%S_to_ppt for use on the device [ppt S-1 ~> 1]
+  real :: degC_to_C           !< A copy of US%degC_to_C for use on the device [C degC-1 ~> 1]
+  real :: m_to_L              !< A copy of US%m_to_L for use on the device [L m-1 ~> 1]
+  real :: T_to_s              !< A copy of US%T_to_s for use on the device [s T-1 ~> 1]
+  real :: kg_m3_to_R          !< A copy of US%kg_m3_to_R for use on the device [R m3 kg-1 ~> 1]
+  real :: m_s_to_L_T          !< A copy of US%m_s_to_L_T for use on the device [L s T-1 m-1 ~> 1]
+  real :: Rho0                !< A copy of CS%Rho0 for use on the device [R ~> kg m-3]
+  real :: Flux_const          !< A copy of CS%Flux_const for use on the device [Z T-1 ~> m s-1]
+  real :: max_p_surf          !< A copy of CS%max_p_surf for use on the device [R L2 T-2 ~> Pa]
+  real :: min_ratio_srestore  !< A copy of CS%min_ratio_srestore for use on the device [nondim]
+  real :: max_delta_srestore  !< A copy of CS%max_delta_srestore for use on the device [S ~> ppt]
+  real :: latent_heat_fusion  !< A copy of CS%latent_heat_fusion for use on the device [J/kg]
+  real :: latent_heat_vapor   !< A copy of CS%latent_heat_vapor for use on the device [J/kg]
+  logical :: max_delta_srestore_file !< A copy of CS%max_delta_srestore_file for use on the device
+  logical :: enthalpy_cpl     !< A copy of CS%enthalpy_cpl for use on the device
 
   call cpu_clock_begin(id_clock_forcing)
 
@@ -331,7 +347,6 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
 
   kg_m2_s_conversion = US%kg_m2s_to_RZ_T
   C_p                    = US%Q_to_J_kg*US%degC_to_C*fluxes%C_p
-  open_ocn_mask(:,:)     = 1.0
   pme_adj(:,:)           = 0.0
   fluxes%vPrecGlobalAdj  = 0.0
   fluxes%vPrecGlobalScl  = 0.0
@@ -417,32 +432,55 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
   fluxes%fluxes_used = .false.
   fluxes%dt_buoy_accum = valid_time
 
+  ! The thermodynamic forcing is found on the device, starting from the host values of its arrays,
+  ! and it is copied back to the host before the code at the end that runs on the host.
+  call update_cap_fluxes_on_device(fluxes)
+  call attach_cap_fluxes_on_device(fluxes)
+  ! The surface pressure arrays are not kept on the device, so they are mapped for this call.
+  !$omp target enter data map(to: fluxes%p_surf) if(associated(fluxes%p_surf))
+  !$omp target enter data map(to: fluxes%p_surf_full) if(associated(fluxes%p_surf_full))
+  !$omp target enter data map(alloc: data_restore, open_ocn_mask)
+
+  ! Copies of unit conversion factors and parameters for use in device loops.
+  W_m2_to_QRZ_T = US%W_m2_to_QRZ_T ; S_to_ppt = US%S_to_ppt ; degC_to_C = US%degC_to_C
+  m_to_L = US%m_to_L ; T_to_s = US%T_to_s ; kg_m3_to_R = US%kg_m3_to_R ; m_s_to_L_T = US%m_s_to_L_T
+  Rho0 = CS%Rho0 ; Flux_const = CS%Flux_const ; max_p_surf = CS%max_p_surf
+  min_ratio_srestore = CS%min_ratio_srestore ; max_delta_srestore = CS%max_delta_srestore
+  max_delta_srestore_file = CS%max_delta_srestore_file
+  latent_heat_fusion = CS%latent_heat_fusion ; latent_heat_vapor = CS%latent_heat_vapor
+  enthalpy_cpl = CS%enthalpy_cpl
+
   if (CS%allow_flux_adjustments) then
     fluxes%heat_added(:,:)=0.0
-    fluxes%salt_flux_added(:,:)=0.0
+    do concurrent (j=jsd:jed, i=isd:ied)
+      fluxes%salt_flux_added(i,j) = 0.0
+    enddo
   endif
 
-  do j=js,je ; do i=is,ie
+  do concurrent (j=js:je, i=is:ie)
     fluxes%salt_flux(i,j) = 0.0
     fluxes%vprec(i,j) = 0.0
-  enddo ; enddo
+  enddo
 
   ! Salinity restoring logic
   if (restore_salinity) then
     call time_interp_external(CS%srestore_handle, Time, data_restore, scale=US%ppt_to_S)
+    !$omp target update to(data_restore)
     ! open_ocn_mask indicates where to restore salinity (1 means restore, 0 does not)
-    open_ocn_mask(:,:) = 1.0
+    do concurrent (j=jsd:jed, i=isd:ied)
+      open_ocn_mask(i,j) = 1.0
+    enddo
     if (CS%mask_srestore_under_ice) then ! Do not restore under sea-ice
-      do j=js,je ; do i=is,ie
-        if (sfc_state%SST(i,j) <= -0.0539*US%degC_to_C*US%S_to_ppt*sfc_state%SSS(i,j)) open_ocn_mask(i,j)=0.0
-      enddo ; enddo
+      do concurrent (j=js:je, i=is:ie)
+        if (sfc_state%SST(i,j) <= -0.0539*degC_to_C*S_to_ppt*sfc_state%SSS(i,j)) open_ocn_mask(i,j)=0.0
+      enddo
     endif
     if (CS%salt_restore_as_sflux) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(delta_sss))
         delta_sss = data_restore(i,j) - sfc_state%SSS(i,j)
-        if (sfc_state%SSS(i,j) >= data_restore(i,j)*CS%min_ratio_srestore) then
-          if (.not. CS%max_delta_srestore_file) then
-            delta_sss = sign(1.0,delta_sss) * min(abs(delta_sss), CS%max_delta_srestore)
+        if (sfc_state%SSS(i,j) >= data_restore(i,j)*min_ratio_srestore) then
+          if (.not. max_delta_srestore_file) then
+            delta_sss = sign(1.0,delta_sss) * min(abs(delta_sss), max_delta_srestore)
           else
             if (abs(delta_sss) > abs(CS%max_delta_srestore_2d(i,j))) then
               if (CS%max_delta_srestore_2d(i,j) < 0.0) then
@@ -453,26 +491,30 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
             endif
           endif !max_delta_srestore_file
         endif !min_ratio_srestore
-        fluxes%salt_flux(i,j) = 1.e-3*US%S_to_ppt*G%mask2dT(i,j) * (CS%Rho0*CS%Flux_const)* &
+        fluxes%salt_flux(i,j) = 1.e-3*S_to_ppt*G%mask2dT(i,j) * (Rho0*Flux_const)* &
                   (CS%basin_mask(i,j)*open_ocn_mask(i,j)*CS%srestore_mask(i,j)) *delta_sss  ! kg Salt m-2 s-1
-      enddo ; enddo
+      enddo
       if (CS%adjust_net_srestore_to_zero) then
         if (CS%adjust_net_srestore_by_scaling) then
-          ! The adjustment is done on the device, where fluxes%salt_flux stays mapped.
-          !$omp target update to(fluxes%salt_flux)
           call adjust_area_mean_to_zero(fluxes%salt_flux, G, fluxes%saltFluxGlobalScl, &
                          unit_scale=US%RZ_T_to_kg_m2s, omp_offload=.true.)
-          !$omp target update from(fluxes%salt_flux)
           fluxes%saltFluxGlobalAdj = 0.
         else
+          ! This adjustment is done on the host.
+          !$omp target update from(fluxes%salt_flux)
           work_sum(is:ie,js:je) =  G%areaT(is:ie,js:je) * fluxes%salt_flux(is:ie,js:je)
           fluxes%saltFluxGlobalAdj = reproducing_sum(work_sum(:,:), isr,ier, jsr,jer, unscale=US%RZL2_to_kg*US%s_to_T) &
                                      / CS%area_surf
           fluxes%salt_flux(is:ie,js:je) = fluxes%salt_flux(is:ie,js:je) -  fluxes%saltFluxGlobalAdj
+          !$omp target update to(fluxes%salt_flux)
         endif
       endif
-      fluxes%salt_flux_added(is:ie,js:je) = fluxes%salt_flux(is:ie,js:je) ! Diagnostic
+      do concurrent (j=js:je, i=is:ie)
+        fluxes%salt_flux_added(i,j) = fluxes%salt_flux(i,j) ! Diagnostic
+      enddo
     else
+      ! The restoring by virtual precipitation is done on the host.
+      !$omp target update from(fluxes%vprec, open_ocn_mask)
       do j=js,je ; do i=is,ie
         if (G%mask2dT(i,j) > 0.0) then
           delta_sss = sfc_state%SSS(i,j) - data_restore(i,j)
@@ -508,10 +550,11 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
           enddo ; enddo
         endif
       endif
+      !$omp target update to(fluxes%vprec)
     endif
   endif
 
-  ! SST restoring logic
+  ! SST restoring logic, which is done on the host
   if (restore_sst) then
     call time_interp_external(CS%trestore_handle, Time, data_restore, scale=US%degC_to_C)
     do j=js,je ; do i=is,ie
@@ -530,12 +573,33 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
     return
   endif
   if (associated(IOB%lrunoff)) then
-    if (CS%liquid_runoff_from_data) call data_override('OCN', 'runoff', IOB%lrunoff, Time)
+    if (CS%liquid_runoff_from_data) then
+      call data_override('OCN', 'runoff', IOB%lrunoff, Time)
+      !$omp target update to(IOB%lrunoff)
+    endif
   endif
 
   ! obtain fluxes from IOB; note the staggering of indices
   i0 = is - isc_bnd ; j0 = js - jsc_bnd
-  do j=js,je ; do i=is,ie
+
+  ! The iceberg fields are set on the host.
+  if (associated(IOB%ustar_berg)) then
+    do j=js,je ; do i=is,ie
+      fluxes%ustar_berg(i,j) = US%m_to_Z*US%T_to_s * IOB%ustar_berg(i-i0,j-j0) * G%mask2dT(i,j)
+    enddo ; enddo
+  endif
+  if (associated(IOB%area_berg)) then
+    do j=js,je ; do i=is,ie
+      fluxes%area_berg(i,j) = IOB%area_berg(i-i0,j-j0) * G%mask2dT(i,j)
+    enddo ; enddo
+  endif
+  if (associated(IOB%mass_berg)) then
+    do j=js,je ; do i=is,ie
+      fluxes%mass_berg(i,j) = US%m_to_Z*US%kg_m3_to_R * IOB%mass_berg(i-i0,j-j0) * G%mask2dT(i,j)
+    enddo ; enddo
+  endif
+
+  do concurrent (j=js:je, i=is:ie)
 
     if (associated(IOB%lprec)) &
       fluxes%lprec(i,j) =  kg_m2_s_conversion * IOB%lprec(i-i0,j-j0) * G%mask2dT(i,j)
@@ -571,24 +635,15 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
       fluxes%frunoff_glc(i,j) = kg_m2_s_conversion * IOB%frunoff_glc(i-i0,j-j0) * G%mask2dT(i,j)
     endif
 
-    if (associated(IOB%ustar_berg)) &
-      fluxes%ustar_berg(i,j) = US%m_to_Z*US%T_to_s * IOB%ustar_berg(i-i0,j-j0) * G%mask2dT(i,j)
-
-    if (associated(IOB%area_berg)) &
-      fluxes%area_berg(i,j) = IOB%area_berg(i-i0,j-j0) * G%mask2dT(i,j)
-
-    if (associated(IOB%mass_berg)) &
-      fluxes%mass_berg(i,j) = US%m_to_Z*US%kg_m3_to_R * IOB%mass_berg(i-i0,j-j0) * G%mask2dT(i,j)
-
     if (associated(IOB%lw_flux)) &
-      fluxes%lw(i,j) = US%W_m2_to_QRZ_T * IOB%lw_flux(i-i0,j-j0) * G%mask2dT(i,j)
+      fluxes%lw(i,j) = W_m2_to_QRZ_T * IOB%lw_flux(i-i0,j-j0) * G%mask2dT(i,j)
 
     if (associated(IOB%t_flux)) &
-      fluxes%sens(i,j) = US%W_m2_to_QRZ_T * IOB%t_flux(i-i0,j-j0) * G%mask2dT(i,j)
+      fluxes%sens(i,j) = W_m2_to_QRZ_T * IOB%t_flux(i-i0,j-j0) * G%mask2dT(i,j)
 
     ! sea ice and snow melt heat flux [Q R Z T-1 ~> W m-2]
     if (associated(IOB%seaice_melt_heat)) &
-      fluxes%seaice_melt_heat(i,j) = US%W_m2_to_QRZ_T * G%mask2dT(i,j) * IOB%seaice_melt_heat(i-i0,j-j0)
+      fluxes%seaice_melt_heat(i,j) = W_m2_to_QRZ_T * G%mask2dT(i,j) * IOB%seaice_melt_heat(i-i0,j-j0)
 
     ! water flux due to sea ice and snow melt [km m-2 s-1]
     if (associated(IOB%seaice_melt)) &
@@ -598,72 +653,72 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
     ! notice minus sign since fprec is positive into the ocean
     if (associated(IOB%fprec)) then
       fluxes%latent(i,j)            = fluxes%latent(i,j) - &
-          IOB%fprec(i-i0,j-j0)*US%W_m2_to_QRZ_T*CS%latent_heat_fusion
-      fluxes%latent_fprec_diag(i,j) = - G%mask2dT(i,j) * IOB%fprec(i-i0,j-j0)*US%W_m2_to_QRZ_T*CS%latent_heat_fusion
+          IOB%fprec(i-i0,j-j0)*W_m2_to_QRZ_T*latent_heat_fusion
+      fluxes%latent_fprec_diag(i,j) = - G%mask2dT(i,j) * IOB%fprec(i-i0,j-j0)*W_m2_to_QRZ_T*latent_heat_fusion
     endif
     ! notice minus sign since frunoff is positive into the ocean
     if (associated(IOB%frunoff)) then
       fluxes%latent(i,j)              = fluxes%latent(i,j) - &
-          IOB%frunoff(i-i0,j-j0) * US%W_m2_to_QRZ_T * CS%latent_heat_fusion
+          IOB%frunoff(i-i0,j-j0) * W_m2_to_QRZ_T * latent_heat_fusion
       fluxes%latent_frunoff_diag(i,j) = - G%mask2dT(i,j) * &
-          IOB%frunoff(i-i0,j-j0) * US%W_m2_to_QRZ_T * CS%latent_heat_fusion
+          IOB%frunoff(i-i0,j-j0) * W_m2_to_QRZ_T * latent_heat_fusion
     endif
     ! notice minus sign since frunoff_glc is positive into the ocean
     if (associated(IOB%frunoff_glc)) then
       fluxes%latent(i,j)              = fluxes%latent(i,j) - &
-          IOB%frunoff_glc(i-i0,j-j0) * US%W_m2_to_QRZ_T * CS%latent_heat_fusion
+          IOB%frunoff_glc(i-i0,j-j0) * W_m2_to_QRZ_T * latent_heat_fusion
       fluxes%latent_frunoff_glc_diag(i,j) = fluxes%latent_frunoff_glc_diag(i,j) - G%mask2dT(i,j) * &
-          IOB%frunoff_glc(i-i0,j-j0) * US%W_m2_to_QRZ_T * CS%latent_heat_fusion
+          IOB%frunoff_glc(i-i0,j-j0) * W_m2_to_QRZ_T * latent_heat_fusion
     endif
     ! Submarine melt (srunoff) is not included in fluxes%latent since it is depth-dependent not a
     ! surface flux. The latent heat associated with srunoff is included in latent heat diagnostics.
     if (associated(IOB%q_flux)) then
       fluxes%latent(i,j)           = fluxes%latent(i,j) + &
-          IOB%q_flux(i-i0,j-j0)*US%W_m2_to_QRZ_T*CS%latent_heat_vapor
-      fluxes%latent_evap_diag(i,j) = G%mask2dT(i,j) * IOB%q_flux(i-i0,j-j0)*US%W_m2_to_QRZ_T*CS%latent_heat_vapor
+          IOB%q_flux(i-i0,j-j0)*W_m2_to_QRZ_T*latent_heat_vapor
+      fluxes%latent_evap_diag(i,j) = G%mask2dT(i,j) * IOB%q_flux(i-i0,j-j0)*W_m2_to_QRZ_T*latent_heat_vapor
     endif
     fluxes%latent(i,j) = G%mask2dT(i,j) * fluxes%latent(i,j)
 
     if (associated(IOB%sw_flux_vis_dir)) &
-      fluxes%sw_vis_dir(i,j) = G%mask2dT(i,j) * US%W_m2_to_QRZ_T * IOB%sw_flux_vis_dir(i-i0,j-j0)
+      fluxes%sw_vis_dir(i,j) = G%mask2dT(i,j) * W_m2_to_QRZ_T * IOB%sw_flux_vis_dir(i-i0,j-j0)
 
     if (associated(IOB%sw_flux_vis_dif)) &
-      fluxes%sw_vis_dif(i,j) = G%mask2dT(i,j) * US%W_m2_to_QRZ_T * IOB%sw_flux_vis_dif(i-i0,j-j0)
+      fluxes%sw_vis_dif(i,j) = G%mask2dT(i,j) * W_m2_to_QRZ_T * IOB%sw_flux_vis_dif(i-i0,j-j0)
 
     if (associated(IOB%sw_flux_nir_dir)) &
-      fluxes%sw_nir_dir(i,j) = G%mask2dT(i,j) * US%W_m2_to_QRZ_T * IOB%sw_flux_nir_dir(i-i0,j-j0)
+      fluxes%sw_nir_dir(i,j) = G%mask2dT(i,j) * W_m2_to_QRZ_T * IOB%sw_flux_nir_dir(i-i0,j-j0)
 
     if (associated(IOB%sw_flux_nir_dif)) &
-      fluxes%sw_nir_dif(i,j) = G%mask2dT(i,j) * US%W_m2_to_QRZ_T * IOB%sw_flux_nir_dif(i-i0,j-j0)
+      fluxes%sw_nir_dif(i,j) = G%mask2dT(i,j) * W_m2_to_QRZ_T * IOB%sw_flux_nir_dif(i-i0,j-j0)
 
     fluxes%sw(i,j) = fluxes%sw_vis_dir(i,j) + fluxes%sw_vis_dif(i,j) + &
                      fluxes%sw_nir_dir(i,j) + fluxes%sw_nir_dif(i,j)
 
     ! enthalpy terms
-    if (CS%enthalpy_cpl) then
+    if (enthalpy_cpl) then
       if (associated(IOB%hrofl)) &
-        fluxes%heat_content_lrunoff(i,j) = US%W_m2_to_QRZ_T * IOB%hrofl(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_lrunoff(i,j) = W_m2_to_QRZ_T * IOB%hrofl(i-i0,j-j0) * G%mask2dT(i,j)
 
       if (associated(IOB%hrofi)) &
-        fluxes%heat_content_frunoff(i,j) = US%W_m2_to_QRZ_T * IOB%hrofi(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_frunoff(i,j) = W_m2_to_QRZ_T * IOB%hrofi(i-i0,j-j0) * G%mask2dT(i,j)
 
       if (associated(IOB%hrain)) &
-        fluxes%heat_content_lprec(i,j)   = US%W_m2_to_QRZ_T * IOB%hrain(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_lprec(i,j)   = W_m2_to_QRZ_T * IOB%hrain(i-i0,j-j0) * G%mask2dT(i,j)
 
       if (associated(IOB%hsnow)) &
-        fluxes%heat_content_fprec(i,j)   = US%W_m2_to_QRZ_T * IOB%hsnow(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_fprec(i,j)   = W_m2_to_QRZ_T * IOB%hsnow(i-i0,j-j0) * G%mask2dT(i,j)
 
        if (associated(IOB%hevap)) &
-        fluxes%heat_content_evap(i,j)    = US%W_m2_to_QRZ_T * IOB%hevap(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_evap(i,j)    = W_m2_to_QRZ_T * IOB%hevap(i-i0,j-j0) * G%mask2dT(i,j)
 
        if (associated(IOB%hcond)) &
-        fluxes%heat_content_cond(i,j)    = US%W_m2_to_QRZ_T * IOB%hcond(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_cond(i,j)    = W_m2_to_QRZ_T * IOB%hcond(i-i0,j-j0) * G%mask2dT(i,j)
 
        if (associated(IOB%hrofl_glc)) &
-        fluxes%heat_content_lrunoff_glc(i,j) = US%W_m2_to_QRZ_T * IOB%hrofl_glc(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_lrunoff_glc(i,j) = W_m2_to_QRZ_T * IOB%hrofl_glc(i-i0,j-j0) * G%mask2dT(i,j)
 
        if (associated(IOB%hrofi_glc)) &
-        fluxes%heat_content_frunoff_glc(i,j) = US%W_m2_to_QRZ_T * IOB%hrofi_glc(i-i0,j-j0) * G%mask2dT(i,j)
+        fluxes%heat_content_frunoff_glc(i,j) = W_m2_to_QRZ_T * IOB%hrofi_glc(i-i0,j-j0) * G%mask2dT(i,j)
     endif
 
     ! sea ice fraction [1]
@@ -671,20 +726,23 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
       fluxes%ice_fraction(i,j) = G%mask2dT(i,j) * IOB%ice_fraction(i-i0,j-j0)
     ! 10-m wind speed squared [m2 s-2]
     if (associated(IOB%u10_sqr) .and. associated(fluxes%u10_sqr)) &
-      fluxes%u10_sqr(i,j) = US%m_to_L**2 * US%T_to_s**2 * G%mask2dT(i,j) * IOB%u10_sqr(i-i0,j-j0)
+      fluxes%u10_sqr(i,j) = m_to_L**2 * T_to_s**2 * G%mask2dT(i,j) * IOB%u10_sqr(i-i0,j-j0)
 
-  enddo ; enddo
+  enddo
 
   ! Copy MARBL-specific IOB fields into fluxes; also set some MARBL-specific forcings to other values
-  ! (constants, values from netCDF, etc)
-  if (CS%use_MARBL_tracers) &
+  ! (constants, values from netCDF, etc).  This is done on the host.
+  if (CS%use_MARBL_tracers) then
+    call update_cap_fluxes_on_host(fluxes)
     call convert_driver_fields_to_forcings(IOB%atm_fine_dust_flux, IOB%atm_coarse_dust_flux, &
                                            IOB%seaice_dust_flux, IOB%atm_bc_flux, IOB%seaice_bc_flux, &
                                            IOB%nhx_dep, IOB%noy_dep, IOB%atm_co2_prog, IOB%atm_co2_diag, &
                                            IOB%afracr, IOB%swnet_afracr, IOB%ifrac_n, IOB%swpen_ifrac_n, &
                                            Time, G, US, i0, j0, fluxes, CS%marbl_forcing_CSp)
+    call update_cap_fluxes_on_device(fluxes)
+  endif
 
-  ! wave to ocean coupling
+  ! wave to ocean coupling, which is done on the host
   if ( associated(IOB%lamult)) then
     do j=js,je ; do i=is,ie
       if (IOB%ice_fraction(i-i0,j-j0) <= 0.05 ) then
@@ -698,26 +756,34 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
 
   ! applied surface pressure from atmosphere and cryosphere
   if (associated(IOB%p)) then
-    if (CS%max_p_surf >= 0.0) then
-      do j=js,je ; do i=is,ie
-        fluxes%p_surf_full(i,j) = G%mask2dT(i,j) * US%kg_m3_to_R*US%m_s_to_L_T**2*IOB%p(i-i0,j-j0)
-        fluxes%p_surf(i,j) = MIN(fluxes%p_surf_full(i,j),CS%max_p_surf)
-      enddo ; enddo
+    if (max_p_surf >= 0.0) then
+      do concurrent (j=js:je, i=is:ie)
+        fluxes%p_surf_full(i,j) = G%mask2dT(i,j) * kg_m3_to_R*m_s_to_L_T**2*IOB%p(i-i0,j-j0)
+        fluxes%p_surf(i,j) = MIN(fluxes%p_surf_full(i,j),max_p_surf)
+      enddo
     else
-      do j=js,je ; do i=is,ie
-        fluxes%p_surf_full(i,j) = G%mask2dT(i,j) * US%kg_m3_to_R*US%m_s_to_L_T**2*IOB%p(i-i0,j-j0)
+      do concurrent (j=js:je, i=is:ie)
+        fluxes%p_surf_full(i,j) = G%mask2dT(i,j) * kg_m3_to_R*m_s_to_L_T**2*IOB%p(i-i0,j-j0)
         fluxes%p_surf(i,j) = fluxes%p_surf_full(i,j)
-      enddo ; enddo
+      enddo
     endif
     fluxes%accumulate_p_surf = .true. ! Multiple components may contribute to surface pressure.
   endif
 
   if (associated(IOB%salt_flux)) then
-    do j=js,je ; do i=is,ie
+    do concurrent (j=js:je, i=is:ie)
       fluxes%salt_flux(i,j)    = G%mask2dT(i,j)*(fluxes%salt_flux(i,j) + kg_m2_s_conversion*IOB%salt_flux(i-i0,j-j0))
       fluxes%salt_flux_in(i,j) = G%mask2dT(i,j)*( kg_m2_s_conversion*IOB%salt_flux(i-i0,j-j0) )
-    enddo ; enddo
+    enddo
   endif
+
+  ! The rest of this routine, the rest of the cap and the forcing code that it calls still use
+  ! the thermodynamic forcing on the host.
+  call update_cap_fluxes_on_host(fluxes)
+  !$omp target exit data map(delete: data_restore, open_ocn_mask)
+  !$omp target exit data map(from: fluxes%p_surf_full) if(associated(fluxes%p_surf_full))
+  !$omp target exit data map(from: fluxes%p_surf) if(associated(fluxes%p_surf))
+  call detach_cap_fluxes_from_device(fluxes)
 
   ! adjust the NET fresh-water flux to zero, if flagged
   if (CS%adjust_net_fresh_water_to_zero) then
@@ -1958,6 +2024,9 @@ subroutine map_forcing_CS_to_device(CS)
 
   !$omp target enter data map(to: CS)
   !$omp target enter data map(to: CS%gust) if(associated(CS%gust))
+  !$omp target enter data map(to: CS%basin_mask) if(associated(CS%basin_mask))
+  !$omp target enter data map(to: CS%srestore_mask) if(associated(CS%srestore_mask))
+  !$omp target enter data map(to: CS%max_delta_srestore_2d) if(associated(CS%max_delta_srestore_2d))
 
 end subroutine map_forcing_CS_to_device
 
@@ -1967,6 +2036,9 @@ subroutine unmap_forcing_CS_from_device(CS)
   type(surface_forcing_CS), pointer :: CS !< The control structure of this module
 
   if (.not.associated(CS)) return
+  !$omp target exit data map(release: CS%max_delta_srestore_2d) if(associated(CS%max_delta_srestore_2d))
+  !$omp target exit data map(release: CS%srestore_mask) if(associated(CS%srestore_mask))
+  !$omp target exit data map(release: CS%basin_mask) if(associated(CS%basin_mask))
   !$omp target exit data map(release: CS%gust) if(associated(CS%gust))
   !$omp target exit data map(release: CS)
 
@@ -2183,6 +2255,111 @@ subroutine unmap_cap_fluxes_from_device(fluxes)
   !$omp target exit data map(release: fluxes%ustar) if(associated(fluxes%ustar))
 
 end subroutine unmap_cap_fluxes_from_device
+
+!> Map the forcing structure to the device for the device code of convert_IOB_to_fluxes,
+!! attaching to it the arrays that map_cap_fluxes_to_device mapped, which copies none of them.
+!! Each call must be paired with a call to detach_cap_fluxes_from_device.
+subroutine attach_cap_fluxes_on_device(fluxes)
+  type(forcing), intent(in) :: fluxes !< A structure containing pointers to all
+                                      !! possible mass, heat or salt flux forcing fields.
+
+  !$omp target enter data map(to: fluxes)
+  !$omp target enter data map(to: fluxes%ustar) if(associated(fluxes%ustar))
+  !$omp target enter data map(to: fluxes%tau_mag) if(associated(fluxes%tau_mag))
+  !$omp target enter data map(to: fluxes%ustar_gustless) if(associated(fluxes%ustar_gustless))
+  !$omp target enter data map(to: fluxes%tau_mag_gustless) if(associated(fluxes%tau_mag_gustless))
+  !$omp target enter data map(to: fluxes%omega_w2x) if(associated(fluxes%omega_w2x))
+  !$omp target enter data map(to: fluxes%lprec) if(associated(fluxes%lprec))
+  !$omp target enter data map(to: fluxes%fprec) if(associated(fluxes%fprec))
+  !$omp target enter data map(to: fluxes%evap) if(associated(fluxes%evap))
+  !$omp target enter data map(to: fluxes%vprec) if(associated(fluxes%vprec))
+  !$omp target enter data map(to: fluxes%lrunoff) if(associated(fluxes%lrunoff))
+  !$omp target enter data map(to: fluxes%frunoff) if(associated(fluxes%frunoff))
+  !$omp target enter data map(to: fluxes%srunoff) if(associated(fluxes%srunoff))
+  !$omp target enter data map(to: fluxes%lrunoff_glc) if(associated(fluxes%lrunoff_glc))
+  !$omp target enter data map(to: fluxes%frunoff_glc) if(associated(fluxes%frunoff_glc))
+  !$omp target enter data map(to: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target enter data map(to: fluxes%seaice_melt_heat) if(associated(fluxes%seaice_melt_heat))
+  !$omp target enter data map(to: fluxes%sw) if(associated(fluxes%sw))
+  !$omp target enter data map(to: fluxes%sw_vis_dir) if(associated(fluxes%sw_vis_dir))
+  !$omp target enter data map(to: fluxes%sw_vis_dif) if(associated(fluxes%sw_vis_dif))
+  !$omp target enter data map(to: fluxes%sw_nir_dir) if(associated(fluxes%sw_nir_dir))
+  !$omp target enter data map(to: fluxes%sw_nir_dif) if(associated(fluxes%sw_nir_dif))
+  !$omp target enter data map(to: fluxes%lw) if(associated(fluxes%lw))
+  !$omp target enter data map(to: fluxes%latent) if(associated(fluxes%latent))
+  !$omp target enter data map(to: fluxes%sens) if(associated(fluxes%sens))
+  !$omp target enter data map(to: fluxes%latent_evap_diag) if(associated(fluxes%latent_evap_diag))
+  !$omp target enter data map(to: fluxes%latent_fprec_diag) if(associated(fluxes%latent_fprec_diag))
+  !$omp target enter data map(to: fluxes%latent_frunoff_diag) if(associated(fluxes%latent_frunoff_diag))
+  !$omp target enter data map(to: fluxes%latent_frunoff_glc_diag) if(associated(fluxes%latent_frunoff_glc_diag))
+  !$omp target enter data map(to: fluxes%salt_flux) if(associated(fluxes%salt_flux))
+  !$omp target enter data map(to: fluxes%salt_flux_in) if(associated(fluxes%salt_flux_in))
+  !$omp target enter data map(to: fluxes%salt_flux_added) if(associated(fluxes%salt_flux_added))
+  !$omp target enter data map(to: fluxes%heat_content_lrunoff) if(associated(fluxes%heat_content_lrunoff))
+  !$omp target enter data map(to: fluxes%heat_content_frunoff) if(associated(fluxes%heat_content_frunoff))
+  !$omp target enter data map(to: fluxes%heat_content_lrunoff_glc) if(associated(fluxes%heat_content_lrunoff_glc))
+  !$omp target enter data map(to: fluxes%heat_content_frunoff_glc) if(associated(fluxes%heat_content_frunoff_glc))
+  !$omp target enter data map(to: fluxes%heat_content_lprec) if(associated(fluxes%heat_content_lprec))
+  !$omp target enter data map(to: fluxes%heat_content_fprec) if(associated(fluxes%heat_content_fprec))
+  !$omp target enter data map(to: fluxes%heat_content_vprec) if(associated(fluxes%heat_content_vprec))
+  !$omp target enter data map(to: fluxes%heat_content_cond) if(associated(fluxes%heat_content_cond))
+  !$omp target enter data map(to: fluxes%heat_content_evap) if(associated(fluxes%heat_content_evap))
+  !$omp target enter data map(to: fluxes%ice_fraction) if(associated(fluxes%ice_fraction))
+  !$omp target enter data map(to: fluxes%u10_sqr) if(associated(fluxes%u10_sqr))
+
+end subroutine attach_cap_fluxes_on_device
+
+!> Release the mapping of the forcing structure that attach_cap_fluxes_on_device made,
+!! leaving its arrays mapped.
+subroutine detach_cap_fluxes_from_device(fluxes)
+  type(forcing), intent(in) :: fluxes !< A structure containing pointers to all
+                                      !! possible mass, heat or salt flux forcing fields.
+
+  !$omp target exit data map(release: fluxes%u10_sqr) if(associated(fluxes%u10_sqr))
+  !$omp target exit data map(release: fluxes%ice_fraction) if(associated(fluxes%ice_fraction))
+  !$omp target exit data map(release: fluxes%heat_content_evap) if(associated(fluxes%heat_content_evap))
+  !$omp target exit data map(release: fluxes%heat_content_cond) if(associated(fluxes%heat_content_cond))
+  !$omp target exit data map(release: fluxes%heat_content_vprec) if(associated(fluxes%heat_content_vprec))
+  !$omp target exit data map(release: fluxes%heat_content_fprec) if(associated(fluxes%heat_content_fprec))
+  !$omp target exit data map(release: fluxes%heat_content_lprec) if(associated(fluxes%heat_content_lprec))
+  !$omp target exit data map(release: fluxes%heat_content_frunoff_glc) if(associated(fluxes%heat_content_frunoff_glc))
+  !$omp target exit data map(release: fluxes%heat_content_lrunoff_glc) if(associated(fluxes%heat_content_lrunoff_glc))
+  !$omp target exit data map(release: fluxes%heat_content_frunoff) if(associated(fluxes%heat_content_frunoff))
+  !$omp target exit data map(release: fluxes%heat_content_lrunoff) if(associated(fluxes%heat_content_lrunoff))
+  !$omp target exit data map(release: fluxes%salt_flux_added) if(associated(fluxes%salt_flux_added))
+  !$omp target exit data map(release: fluxes%salt_flux_in) if(associated(fluxes%salt_flux_in))
+  !$omp target exit data map(release: fluxes%salt_flux) if(associated(fluxes%salt_flux))
+  !$omp target exit data map(release: fluxes%latent_frunoff_glc_diag) if(associated(fluxes%latent_frunoff_glc_diag))
+  !$omp target exit data map(release: fluxes%latent_frunoff_diag) if(associated(fluxes%latent_frunoff_diag))
+  !$omp target exit data map(release: fluxes%latent_fprec_diag) if(associated(fluxes%latent_fprec_diag))
+  !$omp target exit data map(release: fluxes%latent_evap_diag) if(associated(fluxes%latent_evap_diag))
+  !$omp target exit data map(release: fluxes%sens) if(associated(fluxes%sens))
+  !$omp target exit data map(release: fluxes%latent) if(associated(fluxes%latent))
+  !$omp target exit data map(release: fluxes%lw) if(associated(fluxes%lw))
+  !$omp target exit data map(release: fluxes%sw_nir_dif) if(associated(fluxes%sw_nir_dif))
+  !$omp target exit data map(release: fluxes%sw_nir_dir) if(associated(fluxes%sw_nir_dir))
+  !$omp target exit data map(release: fluxes%sw_vis_dif) if(associated(fluxes%sw_vis_dif))
+  !$omp target exit data map(release: fluxes%sw_vis_dir) if(associated(fluxes%sw_vis_dir))
+  !$omp target exit data map(release: fluxes%sw) if(associated(fluxes%sw))
+  !$omp target exit data map(release: fluxes%seaice_melt_heat) if(associated(fluxes%seaice_melt_heat))
+  !$omp target exit data map(release: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target exit data map(release: fluxes%frunoff_glc) if(associated(fluxes%frunoff_glc))
+  !$omp target exit data map(release: fluxes%lrunoff_glc) if(associated(fluxes%lrunoff_glc))
+  !$omp target exit data map(release: fluxes%srunoff) if(associated(fluxes%srunoff))
+  !$omp target exit data map(release: fluxes%frunoff) if(associated(fluxes%frunoff))
+  !$omp target exit data map(release: fluxes%lrunoff) if(associated(fluxes%lrunoff))
+  !$omp target exit data map(release: fluxes%vprec) if(associated(fluxes%vprec))
+  !$omp target exit data map(release: fluxes%evap) if(associated(fluxes%evap))
+  !$omp target exit data map(release: fluxes%fprec) if(associated(fluxes%fprec))
+  !$omp target exit data map(release: fluxes%lprec) if(associated(fluxes%lprec))
+  !$omp target exit data map(release: fluxes%omega_w2x) if(associated(fluxes%omega_w2x))
+  !$omp target exit data map(release: fluxes%tau_mag_gustless) if(associated(fluxes%tau_mag_gustless))
+  !$omp target exit data map(release: fluxes%ustar_gustless) if(associated(fluxes%ustar_gustless))
+  !$omp target exit data map(release: fluxes%tau_mag) if(associated(fluxes%tau_mag))
+  !$omp target exit data map(release: fluxes%ustar) if(associated(fluxes%ustar))
+  !$omp target exit data map(release: fluxes)
+
+end subroutine detach_cap_fluxes_from_device
 
 !> Write out a set of messages with checksums of the fields in an ice_ocen_boundary type
 subroutine ice_ocn_bnd_type_chksum(id, timestep, iobt)
