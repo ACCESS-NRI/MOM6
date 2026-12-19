@@ -2,6 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
+#include "do_concurrent_compat.h"
+
 !> Contains import/export methods for CMEPS.
 module MOM_cap_methods
 
@@ -682,6 +684,9 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   type(ESMF_TimeInterval)         :: timeStep
   integer                         :: dt_int
   real                            :: inv_dt_int  !< The inverse of coupling time interval in s-1.
+  real                            :: m_to_L      !< A copy of US%m_to_L for use on the device [L m-1 ~> 1]
+  integer                         :: ioff, joff  ! The offsets of the local from the global indices
+  integer                         :: idg_offset, jdg_offset ! The offsets of the global from the local indices
   type(ESMF_StateItem_Flag)       :: itemFlag
   integer           , allocatable :: omask(:,:)
   real(ESMF_KIND_R8), allocatable :: melt_potential(:,:)
@@ -744,21 +749,26 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   ! rotate ocn current from tripolar grid back to lat/lon grid x,y => latlon (CCW)
   ! "ocean_grid" has halos and uses local indexing.
 
+  ! The exported fields are found on the device, where ocean_public and the grid are kept, and copied
+  ! to the host for export.
+  ioff = ocean_grid%isc - isc ; joff = ocean_grid%jsc - jsc
+
   allocate(ocz(isc:iec, jsc:jec))
   allocate(ocm(isc:iec, jsc:jec))
   allocate(ocz_rot(isc:iec, jsc:jec))
   allocate(ocm_rot(isc:iec, jsc:jec))
+  !$omp target enter data map(alloc: ocz, ocm, ocz_rot, ocm_rot)
 
-  do j = jsc, jec
-    jg = j + ocean_grid%jsc - jsc
-    do i = isc, iec
-      ig = i + ocean_grid%isc - isc
-      ocz(i,j) = ocean_public%u_surf(i,j)
-      ocm(i,j) = ocean_public%v_surf(i,j)
-      ocz_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocz(i,j) + ocean_grid%sin_rot(ig,jg)*ocm(i,j)
-      ocm_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocm(i,j) - ocean_grid%sin_rot(ig,jg)*ocz(i,j)
-    enddo
+  do concurrent (j=jsc:jec, i=isc:iec) DO_LOCALITY(local(ig, jg))
+    jg = j + joff
+    ig = i + ioff
+    ocz(i,j) = ocean_public%u_surf(i,j)
+    ocm(i,j) = ocean_public%v_surf(i,j)
+    ocz_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocz(i,j) + ocean_grid%sin_rot(ig,jg)*ocm(i,j)
+    ocm_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocm(i,j) - ocean_grid%sin_rot(ig,jg)*ocz(i,j)
   enddo
+  !$omp target exit data map(delete: ocz, ocm)
+  !$omp target exit data map(from: ocz_rot, ocm_rot)
 
   call State_SetExport(exportState, 'So_u', isc, iec, jsc, jec, ocz_rot, ocean_grid, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -785,17 +795,17 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   ! Convert from J/m^2 to W/m^2 and make sure Melt_potential is always <= 0
 
   allocate(melt_potential(isc:iec, jsc:jec))
+  !$omp target enter data map(alloc: melt_potential)
 
-  do j = jsc,jec
-    do i = isc,iec
-      if (ocean_public%frazil(i,j) > 0.0) then
-        melt_potential(i,j) =  ocean_public%frazil(i,j) * inv_dt_int
-      else
-        melt_potential(i,j) = -ocean_public%melt_potential(i,j) * inv_dt_int
-        if (melt_potential(i,j) > 0.0) melt_potential(i,j) = 0.0
-      endif
-    enddo
+  do concurrent (j=jsc:jec, i=isc:iec)
+    if (ocean_public%frazil(i,j) > 0.0) then
+      melt_potential(i,j) =  ocean_public%frazil(i,j) * inv_dt_int
+    else
+      melt_potential(i,j) = -ocean_public%melt_potential(i,j) * inv_dt_int
+      if (melt_potential(i,j) > 0.0) melt_potential(i,j) = 0.0
+    endif
   enddo
+  !$omp target exit data map(from: melt_potential)
 
   call State_SetExport(exportState, 'Fioo_q', isc, iec, jsc, jec, &
        melt_potential, ocean_grid, areacor=mod2med_areacor, rc=rc)
@@ -823,90 +833,92 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
            source=0.0_ESMF_KIND_R8)
   allocate(dhdx_rot(isc:iec, jsc:jec)) !global indices without halos
   allocate(dhdy_rot(isc:iec, jsc:jec)) !global indices without halos
+  !$omp target enter data map(to: ssh) map(alloc: dhdx, dhdy, dhdx_rot, dhdy_rot)
+  m_to_L = ocean_grid%US%m_to_L
+  idg_offset = ocean_grid%idg_offset ; jdg_offset = ocean_grid%jdg_offset
 
   ! Make a copy of ssh in order to do a halo update (ssh has local indexing with halos)
-  do j = ocean_grid%jsc, ocean_grid%jec
-    jloc = j + ocean_grid%jdg_offset
-    do i = ocean_grid%isc,ocean_grid%iec
-      iloc = i + ocean_grid%idg_offset
-      ssh(i,j) = ocean_public%sea_lev(iloc,jloc)
-    enddo
+  do concurrent (j=ocean_grid%jsc:ocean_grid%jec, i=ocean_grid%isc:ocean_grid%iec) &
+      DO_LOCALITY(local(iloc, jloc))
+    jloc = j + jdg_offset
+    iloc = i + idg_offset
+    ssh(i,j) = ocean_public%sea_lev(iloc,jloc)
   enddo
 
-  ! Update halo of ssh so we can calculate gradients (local indexing)
+  ! Update halo of ssh so we can calculate gradients (local indexing).  The halo update is done on the host.
+  !$omp target update from(ssh)
   call pass_var(ssh, ocean_grid%domain)
+  !$omp target update to(ssh)
 
   ! d/dx ssh
   ! This is a simple second-order difference
   ! dhdx(i,j) = 0.5 * (ssh(i+1,j) - ssh(i-1,j)) * ocean_grid%US%m_to_L*ocean_grid%IdxT(i,j) * ocean_grid%mask2dT(ig,jg)
 
-  do jglob = jsc, jec
-    j  = jglob + ocean_grid%jsc - jsc
-    do iglob = isc,iec
-      i  = iglob + ocean_grid%isc - isc
-      ! This is a PLM slope which might be less prone to the A-grid null mode
-      slp_L = (ssh(I,j) - ssh(I-1,j)) * ocean_grid%mask2dCu(i-1,j)
-      if (ocean_grid%mask2dCu(i-1,j)==0.) slp_L = 0.
-      slp_R = (ssh(I+1,j) - ssh(I,j)) * ocean_grid%mask2dCu(i,j)
-      if (ocean_grid%mask2dCu(i+1,j)==0.) slp_R = 0.
-      slp_C = 0.5 * (slp_L + slp_R)
-      if ( (slp_L * slp_R) > 0.0 ) then
-        ! This limits the slope so that the edge values are bounded by the
-        ! two cell averages spanning the edge.
-        u_min = min( ssh(i-1,j), ssh(i,j), ssh(i+1,j) )
-        u_max = max( ssh(i-1,j), ssh(i,j), ssh(i+1,j) )
-        slope = sign( min( abs(slp_C), 2.*min( ssh(i,j) - u_min, u_max - ssh(i,j) ) ), slp_C )
-      else
-        ! Extrema in the mean values require a PCM reconstruction avoid generating
-        ! larger extreme values.
-        slope = 0.0
-      endif
-      dhdx(iglob,jglob) = slope * ocean_grid%US%m_to_L*ocean_grid%IdxT(i,j) * ocean_grid%mask2dT(i,j)
-      if (ocean_grid%mask2dT(i,j)==0.) dhdx(iglob,jglob) = 0.0
-    enddo
+  do concurrent (jglob=jsc:jec, iglob=isc:iec) &
+      DO_LOCALITY(local(i, j, slp_L, slp_R, slp_C, slope, u_min, u_max))
+    j  = jglob + joff
+    i  = iglob + ioff
+    ! This is a PLM slope which might be less prone to the A-grid null mode
+    slp_L = (ssh(I,j) - ssh(I-1,j)) * ocean_grid%mask2dCu(i-1,j)
+    if (ocean_grid%mask2dCu(i-1,j)==0.) slp_L = 0.
+    slp_R = (ssh(I+1,j) - ssh(I,j)) * ocean_grid%mask2dCu(i,j)
+    if (ocean_grid%mask2dCu(i+1,j)==0.) slp_R = 0.
+    slp_C = 0.5 * (slp_L + slp_R)
+    if ( (slp_L * slp_R) > 0.0 ) then
+      ! This limits the slope so that the edge values are bounded by the
+      ! two cell averages spanning the edge.
+      u_min = min( ssh(i-1,j), ssh(i,j), ssh(i+1,j) )
+      u_max = max( ssh(i-1,j), ssh(i,j), ssh(i+1,j) )
+      slope = sign( min( abs(slp_C), 2.*min( ssh(i,j) - u_min, u_max - ssh(i,j) ) ), slp_C )
+    else
+      ! Extrema in the mean values require a PCM reconstruction avoid generating
+      ! larger extreme values.
+      slope = 0.0
+    endif
+    dhdx(iglob,jglob) = slope * m_to_L*ocean_grid%IdxT(i,j) * ocean_grid%mask2dT(i,j)
+    if (ocean_grid%mask2dT(i,j)==0.) dhdx(iglob,jglob) = 0.0
   enddo
 
   ! d/dy ssh
   ! This is a simple second-order difference
   ! dhdy(i,j) = 0.5 * (ssh(i,j+1) - ssh(i,j-1)) * ocean_grid%US%m_to_L*ocean_grid%IdyT(i,j) * ocean_grid%mask2dT(ig,jg)
 
-  do jglob = jsc, jec
-    j = jglob + ocean_grid%jsc - jsc
-    do iglob = isc,iec
-      i = iglob + ocean_grid%isc - isc
-      ! This is a PLM slope which might be less prone to the A-ocean_grid null mode
-      slp_L = ssh(i,J) - ssh(i,J-1) * ocean_grid%mask2dCv(i,j-1)
-      if (ocean_grid%mask2dCv(i,j-1)==0.) slp_L = 0.
-      slp_R = ssh(i,J+1) - ssh(i,J) * ocean_grid%mask2dCv(i,j)
-      if (ocean_grid%mask2dCv(i,j+1)==0.) slp_R = 0.
-      slp_C = 0.5 * (slp_L + slp_R)
-      if ((slp_L * slp_R) > 0.0) then
-        ! This limits the slope so that the edge values are bounded by the
-        ! two cell averages spanning the edge.
-        u_min = min( ssh(i,j-1), ssh(i,j), ssh(i,j+1) )
-        u_max = max( ssh(i,j-1), ssh(i,j), ssh(i,j+1) )
-        slope = sign( min( abs(slp_C), 2.*min( ssh(i,j) - u_min, u_max - ssh(i,j) ) ), slp_C )
-      else
-        ! Extrema in the mean values require a PCM reconstruction avoid generating
-        ! larger extreme values.
-        slope = 0.0
-      endif
-      dhdy(iglob,jglob) = slope * ocean_grid%US%m_to_L*ocean_grid%IdyT(i,j) * ocean_grid%mask2dT(i,j)
-      if (ocean_grid%mask2dT(i,j)==0.) dhdy(iglob,jglob) = 0.0
-    enddo
+  do concurrent (jglob=jsc:jec, iglob=isc:iec) &
+      DO_LOCALITY(local(i, j, slp_L, slp_R, slp_C, slope, u_min, u_max))
+    j = jglob + joff
+    i = iglob + ioff
+    ! This is a PLM slope which might be less prone to the A-ocean_grid null mode
+    slp_L = ssh(i,J) - ssh(i,J-1) * ocean_grid%mask2dCv(i,j-1)
+    if (ocean_grid%mask2dCv(i,j-1)==0.) slp_L = 0.
+    slp_R = ssh(i,J+1) - ssh(i,J) * ocean_grid%mask2dCv(i,j)
+    if (ocean_grid%mask2dCv(i,j+1)==0.) slp_R = 0.
+    slp_C = 0.5 * (slp_L + slp_R)
+    if ((slp_L * slp_R) > 0.0) then
+      ! This limits the slope so that the edge values are bounded by the
+      ! two cell averages spanning the edge.
+      u_min = min( ssh(i,j-1), ssh(i,j), ssh(i,j+1) )
+      u_max = max( ssh(i,j-1), ssh(i,j), ssh(i,j+1) )
+      slope = sign( min( abs(slp_C), 2.*min( ssh(i,j) - u_min, u_max - ssh(i,j) ) ), slp_C )
+    else
+      ! Extrema in the mean values require a PCM reconstruction avoid generating
+      ! larger extreme values.
+      slope = 0.0
+    endif
+    dhdy(iglob,jglob) = slope * m_to_L*ocean_grid%IdyT(i,j) * ocean_grid%mask2dT(i,j)
+    if (ocean_grid%mask2dT(i,j)==0.) dhdy(iglob,jglob) = 0.0
   enddo
 
   ! rotate slopes from tripolar grid back to lat/lon grid,  x,y => latlon (CCW)
   ! "ocean_grid" uses has halos and uses local indexing.
 
-  do j = jsc, jec
-    jg = j + ocean_grid%jsc - jsc
-    do i = isc, iec
-      ig = i + ocean_grid%isc - isc
-      dhdx_rot(i,j) = ocean_grid%cos_rot(ig,jg)*dhdx(i,j) + ocean_grid%sin_rot(ig,jg)*dhdy(i,j)
-      dhdy_rot(i,j) = ocean_grid%cos_rot(ig,jg)*dhdy(i,j) - ocean_grid%sin_rot(ig,jg)*dhdx(i,j)
-    enddo
+  do concurrent (j=jsc:jec, i=isc:iec) DO_LOCALITY(local(ig, jg))
+    jg = j + joff
+    ig = i + ioff
+    dhdx_rot(i,j) = ocean_grid%cos_rot(ig,jg)*dhdx(i,j) + ocean_grid%sin_rot(ig,jg)*dhdy(i,j)
+    dhdy_rot(i,j) = ocean_grid%cos_rot(ig,jg)*dhdy(i,j) - ocean_grid%sin_rot(ig,jg)*dhdx(i,j)
   enddo
+  !$omp target exit data map(delete: ssh, dhdx, dhdy)
+  !$omp target exit data map(from: dhdx_rot, dhdy_rot)
 
   call State_SetExport(exportState, 'So_dhdx', isc, iec, jsc, jec, dhdx_rot, ocean_grid, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
