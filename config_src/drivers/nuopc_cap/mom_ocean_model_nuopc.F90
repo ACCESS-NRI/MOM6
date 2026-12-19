@@ -70,9 +70,9 @@ use MOM_surface_forcing_nuopc, only : convert_IOB_to_forces, ice_ocn_bnd_type_ch
 use MOM_surface_forcing_nuopc, only : ice_ocean_boundary_type, surface_forcing_CS
 use MOM_surface_forcing_nuopc, only : forcing_save_restart
 use MOM_surface_forcing_nuopc, only : update_IOB_on_device, unmap_IOB_from_device
-use MOM_surface_forcing_nuopc, only : update_cap_forces_on_device, unmap_cap_forces_from_device
-use MOM_surface_forcing_nuopc, only : update_cap_fluxes_on_device, unmap_cap_fluxes_from_device
+use MOM_surface_forcing_nuopc, only : unmap_cap_forces_from_device, unmap_cap_fluxes_from_device
 use MOM_surface_forcing_nuopc, only : unmap_forcing_CS_from_device
+use MOM_surface_forcing_nuopc, only : begin_cap_forcing_on_device, end_cap_forcing_on_device
 use get_stochy_pattern_mod,  only : write_stoch_restart_ocn
 use stochy_data_mod,         only : stoch_restfile
 use iso_fortran_env,           only : int64
@@ -572,6 +572,7 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   logical :: do_dyn       ! If true, step the ocean dynamics and transport.
   logical :: do_thermo    ! If true, step the ocean thermodynamics.
   logical :: step_thermo           ! If true, take a thermodynamic step.
+  logical :: use_flux_tmp  ! If true, the new fluxes are set in OS%flux_tmp and accumulated into OS%fluxes.
   integer :: secs, days
   integer :: is, ie, js, je
 
@@ -609,7 +610,9 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   call convert_IOB_to_forces(Ice_ocean_boundary, OS%forces, index_bnds, OS%Time, &
                              OS%grid, OS%US, OS%forcing_CSp)
 
-  if (OS%fluxes%fluxes_used) then
+  ! If the fluxes have not been used since the last call, the new fluxes are accumulated with them.
+  use_flux_tmp = .not.OS%fluxes%fluxes_used
+  if (.not.use_flux_tmp) then
 
     if (do_thermo) &
       call convert_IOB_to_fluxes(Ice_ocean_boundary, OS%fluxes, index_bnds, OS%Time, dt_coupling, &
@@ -632,8 +635,10 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
                           OS%sfc_state, dt_coupling, OS%marine_ice_CSp)
     endif
 
-    ! Fields that exist in both the forcing and mech_forcing types must be copied.
-    call copy_common_forcing_fields(OS%forces, OS%fluxes, OS%grid, skip_pres=.true.)
+    ! Fields that exist in both the forcing and mech_forcing types must be copied.  This copy and the
+    ! derived forcing fields below are found on the device.
+    call begin_cap_forcing_on_device(OS%forces, OS%fluxes)
+    call copy_common_forcing_fields(OS%forces, OS%fluxes, OS%grid, skip_pres=.true., do_offload=.true.)
 
     if (coupler_type_initialized(OS%fluxes%tr_fluxes)) then
       call enable_averages(dt_coupling, OS%Time + Ocean_coupling_time_step, OS%diag) !Is this needed?
@@ -660,22 +665,26 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
                           OS%sfc_state, dt_coupling, OS%marine_ice_CSp)
     endif
 
-    call forcing_accumulate(OS%flux_tmp, OS%forces, OS%fluxes, OS%grid, weight)
+    ! The fluxes are accumulated, and the derived forcing fields below found, on the device.
+    call begin_cap_forcing_on_device(OS%forces, OS%fluxes, OS%flux_tmp)
+    call forcing_accumulate(OS%flux_tmp, OS%forces, OS%fluxes, OS%grid, weight, do_offload=.true.)
     ! Some of the fields that exist in both the forcing and mech_forcing types
     ! (e.g., ustar) are time-averages must be copied back to the forces type.
-    call copy_back_forcing_fields(OS%fluxes, OS%forces, OS%grid)
+    call copy_back_forcing_fields(OS%fluxes, OS%forces, OS%grid, do_offload=.true.)
 
     !weight of the current flux in the running average
     if (coupler_type_initialized(OS%flux_tmp%tr_fluxes)) &
       call MOM_generic_tracer_fluxes_accumulate(OS%flux_tmp, weight)
   endif
-  call set_derived_forcing_fields(OS%forces, OS%fluxes, OS%grid, OS%US, OS%GV%Rho0)
-  call set_net_mass_forcing(OS%fluxes, OS%forces, OS%grid, OS%US)
-
-  ! The forcing arrays that the cap keeps mapped to the device were set on the host above, and the
-  ! maps of them in step_MOM copy nothing because they are already mapped.
-  call update_cap_forces_on_device(OS%forces)
-  call update_cap_fluxes_on_device(OS%fluxes)
+  call set_derived_forcing_fields(OS%forces, OS%fluxes, OS%grid, OS%US, OS%GV%Rho0, do_offload=.true.)
+  call set_net_mass_forcing(OS%fluxes, OS%forces, OS%grid, OS%US, do_offload=.true.)
+  if (use_flux_tmp) then
+    call end_cap_forcing_on_device(OS%forces, OS%fluxes, OS%flux_tmp)
+  else
+    call end_cap_forcing_on_device(OS%forces, OS%fluxes)
+  endif
+  ! The forcing arrays that the cap keeps mapped to the device are now current on both the host and
+  ! the device, and the maps of them in step_MOM copy nothing because they are already mapped.
 
   if (OS%use_waves) then
     if (OS%wave_method /= "EFACTOR") then

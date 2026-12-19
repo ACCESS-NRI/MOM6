@@ -55,9 +55,10 @@ public surface_forcing_init
 public forcing_save_restart
 public ice_ocn_bnd_type_chksum
 public update_IOB_on_device, unmap_IOB_from_device
-public update_cap_forces_on_device, update_cap_forces_on_host, unmap_cap_forces_from_device
+public unmap_cap_forces_from_device
 public unmap_forcing_CS_from_device
-public update_cap_fluxes_on_device, update_cap_fluxes_on_host, unmap_cap_fluxes_from_device
+public begin_cap_forcing_on_device, end_cap_forcing_on_device
+public unmap_cap_fluxes_from_device
 
 private apply_flux_adjustments
 private apply_force_adjustments
@@ -2360,6 +2361,55 @@ subroutine detach_cap_fluxes_from_device(fluxes)
   !$omp target exit data map(release: fluxes)
 
 end subroutine detach_cap_fluxes_from_device
+
+!> Prepare the forcing types for forcing routines that are called with do_offload: copy to the device
+!! the host values of the arrays that the cap keeps there, and map the structures to the device with
+!! these arrays attached, together with the surface pressure arrays, which the cap does not keep
+!! there.  Each call must be paired with a call to end_cap_forcing_on_device with the same arguments.
+subroutine begin_cap_forcing_on_device(forces, fluxes, flux_tmp)
+  type(mech_forcing),      intent(in) :: forces   !< A structure with the driving mechanical forces
+  type(forcing),           intent(in) :: fluxes   !< A structure containing thermodynamic forcing fields
+  type(forcing), optional, intent(in) :: flux_tmp !< A second structure containing thermodynamic forcing fields
+
+  call update_cap_forces_on_device(forces)
+  call update_cap_fluxes_on_device(fluxes)
+  call attach_cap_forces_on_device(forces)
+  call attach_cap_fluxes_on_device(fluxes)
+  !$omp target enter data map(to: forces%p_surf) if(associated(forces%p_surf))
+  !$omp target enter data map(to: fluxes%p_surf) if(associated(fluxes%p_surf))
+  !$omp target enter data map(to: fluxes%p_surf_full) if(associated(fluxes%p_surf_full))
+  if (present(flux_tmp)) then
+    call update_cap_fluxes_on_device(flux_tmp)
+    call attach_cap_fluxes_on_device(flux_tmp)
+    !$omp target enter data map(to: flux_tmp%p_surf) if(associated(flux_tmp%p_surf))
+    !$omp target enter data map(to: flux_tmp%p_surf_full) if(associated(flux_tmp%p_surf_full))
+  endif
+
+end subroutine begin_cap_forcing_on_device
+
+!> Copy the arrays of forces and fluxes that the cap keeps on the device, and the surface pressure
+!! arrays of fluxes, back to the host, and release the mapping of the forcing types that
+!! begin_cap_forcing_on_device made.  flux_tmp is not copied back, because the forcing routines
+!! only read it.
+subroutine end_cap_forcing_on_device(forces, fluxes, flux_tmp)
+  type(mech_forcing),      intent(in) :: forces   !< A structure with the driving mechanical forces
+  type(forcing),           intent(in) :: fluxes   !< A structure containing thermodynamic forcing fields
+  type(forcing), optional, intent(in) :: flux_tmp !< A second structure containing thermodynamic forcing fields
+
+  call update_cap_forces_on_host(forces)
+  call update_cap_fluxes_on_host(fluxes)
+  if (present(flux_tmp)) then
+    !$omp target exit data map(release: flux_tmp%p_surf_full) if(associated(flux_tmp%p_surf_full))
+    !$omp target exit data map(release: flux_tmp%p_surf) if(associated(flux_tmp%p_surf))
+    call detach_cap_fluxes_from_device(flux_tmp)
+  endif
+  !$omp target exit data map(from: fluxes%p_surf_full) if(associated(fluxes%p_surf_full))
+  !$omp target exit data map(from: fluxes%p_surf) if(associated(fluxes%p_surf))
+  !$omp target exit data map(release: forces%p_surf) if(associated(forces%p_surf))
+  call detach_cap_fluxes_from_device(fluxes)
+  call detach_cap_forces_from_device(forces)
+
+end subroutine end_cap_forcing_on_device
 
 !> Write out a set of messages with checksums of the fields in an ice_ocen_boundary type
 subroutine ice_ocn_bnd_type_chksum(id, timestep, iobt)
