@@ -69,6 +69,9 @@ use MOM_surface_forcing_nuopc, only : surface_forcing_init, convert_IOB_to_fluxe
 use MOM_surface_forcing_nuopc, only : convert_IOB_to_forces, ice_ocn_bnd_type_chksum
 use MOM_surface_forcing_nuopc, only : ice_ocean_boundary_type, surface_forcing_CS
 use MOM_surface_forcing_nuopc, only : forcing_save_restart
+use MOM_surface_forcing_nuopc, only : update_IOB_on_device, unmap_IOB_from_device
+use MOM_surface_forcing_nuopc, only : update_cap_forces_on_device, unmap_cap_forces_from_device
+use MOM_surface_forcing_nuopc, only : update_cap_fluxes_on_device, unmap_cap_fluxes_from_device
 use get_stochy_pattern_mod,  only : write_stoch_restart_ocn
 use stochy_data_mod,         only : stoch_restfile
 use iso_fortran_env,           only : int64
@@ -597,6 +600,9 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   ! Translate Ice_ocean_boundary into fluxes.
   call get_domain_extent(Ocean_sfc%Domain, index_bnds(1), index_bnds(2), index_bnds(3), index_bnds(4))
 
+  ! The ice-ocean boundary fields were just set on the host (by mom_import).
+  call update_IOB_on_device(Ice_ocean_boundary, OS%forcing_CSp)
+
   weight = 1.0
 
   call convert_IOB_to_forces(Ice_ocean_boundary, OS%forces, index_bnds, OS%Time, &
@@ -664,6 +670,11 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   endif
   call set_derived_forcing_fields(OS%forces, OS%fluxes, OS%grid, OS%US, OS%GV%Rho0)
   call set_net_mass_forcing(OS%fluxes, OS%forces, OS%grid, OS%US)
+
+  ! The forcing arrays that the cap keeps mapped to the device were set on the host above, and the
+  ! maps of them in step_MOM copy nothing because they are already mapped.
+  call update_cap_forces_on_device(OS%forces)
+  call update_cap_fluxes_on_device(OS%fluxes)
 
   if (OS%use_waves) then
     if (OS%wave_method /= "EFACTOR") then
@@ -869,7 +880,7 @@ end subroutine ocean_model_restart
 
 !> ocean_model_end terminates the model run, saving the ocean state in a restart
 !! and deallocating any data associated with the ocean.
-subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart)
+subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart, Ice_ocean_boundary)
   type(ocean_public_type), intent(inout) :: Ocean_sfc   !< An ocean_public_type structure that is
                                                         !! to be deallocated upon termination.
   type(ocean_state_type),  pointer       :: Ocean_state !< A pointer to the structure containing
@@ -877,9 +888,17 @@ subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart)
                                                         !! upon termination.
   type(time_type),         intent(in)    :: Time        !< The model time, used for writing restarts.
   logical,                 intent(in)    :: write_restart !< true => write restart file
+  type(ice_ocean_boundary_type), &
+                 optional, intent(in)    :: Ice_ocean_boundary !< The ice-ocean boundary type that
+                                                        !! update_ocean_model was called with, whose
+                                                        !! arrays are unmapped from the device here.
 
   if (write_restart) call ocean_model_save_restart(Ocean_state, Time)
   call diag_mediator_end(Time, Ocean_state%diag, end_diag_manager=.true.)
+  call unmap_cap_fluxes_from_device(Ocean_state%flux_tmp)
+  call unmap_cap_fluxes_from_device(Ocean_state%fluxes)
+  call unmap_cap_forces_from_device(Ocean_state%forces)
+  if (present(Ice_ocean_boundary)) call unmap_IOB_from_device(Ice_ocean_boundary, Ocean_state%forcing_CSp)
   call MOM_end(Ocean_state%MOM_CSp)
   !$omp target exit data map(delete: Ocean_state%MOM_CSp)
   call unmap_surface_state_from_device(Ocean_state%sfc_state)
