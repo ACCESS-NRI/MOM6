@@ -72,6 +72,7 @@ use MOM_surface_forcing_nuopc, only : forcing_save_restart
 use MOM_surface_forcing_nuopc, only : update_IOB_on_device, unmap_IOB_from_device
 use MOM_surface_forcing_nuopc, only : update_cap_forces_on_device, unmap_cap_forces_from_device
 use MOM_surface_forcing_nuopc, only : update_cap_fluxes_on_device, unmap_cap_fluxes_from_device
+use MOM_surface_forcing_nuopc, only : unmap_forcing_CS_from_device
 use get_stochy_pattern_mod,  only : write_stoch_restart_ocn
 use stochy_data_mod,         only : stoch_restfile
 use iso_fortran_env,           only : int64
@@ -899,6 +900,7 @@ subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart, Ice_ocea
   call unmap_cap_fluxes_from_device(Ocean_state%fluxes)
   call unmap_cap_forces_from_device(Ocean_state%forces)
   if (present(Ice_ocean_boundary)) call unmap_IOB_from_device(Ice_ocean_boundary, Ocean_state%forcing_CSp)
+  call unmap_forcing_CS_from_device(Ocean_state%forcing_CSp)
   call MOM_end(Ocean_state%MOM_CSp)
   !$omp target exit data map(delete: Ocean_state%MOM_CSp)
   call unmap_surface_state_from_device(Ocean_state%sfc_state)

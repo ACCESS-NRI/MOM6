@@ -2,6 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
+#include "do_concurrent_compat.h"
+
 !> Converts the input ESMF data (import data) to a MOM-specific data type (surface_forcing_CS).
 module MOM_surface_forcing_nuopc
 
@@ -54,6 +56,7 @@ public forcing_save_restart
 public ice_ocn_bnd_type_chksum
 public update_IOB_on_device, unmap_IOB_from_device
 public update_cap_forces_on_device, update_cap_forces_on_host, unmap_cap_forces_from_device
+public unmap_forcing_CS_from_device
 public update_cap_fluxes_on_device, update_cap_fluxes_on_host, unmap_cap_fluxes_from_device
 
 private apply_flux_adjustments
@@ -803,6 +806,13 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   real :: Kv_rho_ice    !< (CS%Kv_sea_ice / CS%density_sea_ice) [L4 Z-2 T-1 R-1 ~> m5 s-1 kg-1]
   real :: mass_ice      !< mass of sea ice at a face [R Z ~> kg m-2]
   real :: mass_eff      !< effective mass of sea ice for rigidity [R Z ~> kg m-2]
+  real :: L_to_Z        !< A copy of US%L_to_Z for use on the device [Z L-1 ~> 1]
+  real :: kg_m3_to_R    !< A copy of US%kg_m3_to_R for use on the device [R m3 kg-1 ~> 1]
+  real :: m_s_to_L_T    !< A copy of US%m_s_to_L_T for use on the device [L s T-1 m-1 ~> 1]
+  real :: max_p_surf    !< A copy of CS%max_p_surf for use on the device [R L2 T-2 ~> Pa]
+  real :: gust_const    !< A copy of CS%gust_const for use on the device [R L Z T-2 ~> Pa]
+  real :: rigid_sea_ice_mass !< A copy of CS%rigid_sea_ice_mass for use on the device [R Z ~> kg m-2]
+  logical :: read_gust_2d  !< A copy of CS%read_gust_2d for use on the device
 
   integer :: wind_stagger  !< AGRID, BGRID_NE, or CGRID_NE (integers from MOM_domains)
   logical :: first_call    !< True on the first call, which allocates the arrays of forces and maps
@@ -855,10 +865,6 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
     call safe_alloc_ptr(forces%rigidity_ice_v,isd,ied,JsdB,JedB)
   endif
 
-  forces%accumulate_rigidity = .true. ! Multiple components may contribute to rigidity.
-  if (associated(forces%rigidity_ice_u)) forces%rigidity_ice_u(:,:) = 0.0
-  if (associated(forces%rigidity_ice_v)) forces%rigidity_ice_v(:,:) = 0.0
-
   if ( associated(IOB%lamult) ) then
     call allocate_mech_forcing(G, forces, waves=.true., num_stk_bands=0)
   elseif ( associated(IOB%ustkb) ) then
@@ -868,6 +874,30 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   ! The arrays that the device code of the cap uses stay mapped to the device from here on.
   if (first_call) call map_cap_forces_to_device(forces)
 
+  ! The mechanical forcing is found on the device, starting from the host values of its arrays,
+  ! and it is copied back to the host at the end for the code that still uses it there.
+  call update_cap_forces_on_device(forces)
+  call attach_cap_forces_on_device(forces)
+  !$omp target enter data map(to: forces%p_surf)
+  !$omp target enter data map(alloc: taux_at_h, tauy_at_h)
+
+  ! Copies of unit conversion factors and parameters for use in device loops.
+  L_to_Z = US%L_to_Z ; kg_m3_to_R = US%kg_m3_to_R ; m_s_to_L_T = US%m_s_to_L_T
+  max_p_surf = CS%max_p_surf ; gust_const = CS%gust_const ; read_gust_2d = CS%read_gust_2d
+  rigid_sea_ice_mass = CS%rigid_sea_ice_mass
+
+  forces%accumulate_rigidity = .true. ! Multiple components may contribute to rigidity.
+  if (associated(forces%rigidity_ice_u)) then
+    do concurrent (j=jsd:jed, I=IsdB:IedB)
+      forces%rigidity_ice_u(I,j) = 0.0
+    enddo
+  endif
+  if (associated(forces%rigidity_ice_v)) then
+    do concurrent (J=JsdB:JedB, i=isd:ied)
+      forces%rigidity_ice_v(i,J) = 0.0
+    enddo
+  endif
+
   ! applied surface pressure from atmosphere and cryosphere
   if (CS%use_limited_P_SSH) then
     forces%p_surf_SSH => forces%p_surf
@@ -875,22 +905,22 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
     forces%p_surf_SSH => forces%p_surf_full
   endif
   if (associated(IOB%p)) then
-    if (CS%max_p_surf >= 0.0) then
-      do j=js,je ; do i=is,ie
-        forces%p_surf_full(i,j) = G%mask2dT(i,j) * US%kg_m3_to_R*US%m_s_to_L_T**2*IOB%p(i-i0,j-j0)
-        forces%p_surf(i,j) = MIN(forces%p_surf_full(i,j),CS%max_p_surf)
-      enddo ; enddo
+    if (max_p_surf >= 0.0) then
+      do concurrent (j=js:je, i=is:ie)
+        forces%p_surf_full(i,j) = G%mask2dT(i,j) * kg_m3_to_R*m_s_to_L_T**2*IOB%p(i-i0,j-j0)
+        forces%p_surf(i,j) = MIN(forces%p_surf_full(i,j),max_p_surf)
+      enddo
     else
-      do j=js,je ; do i=is,ie
-        forces%p_surf_full(i,j) = G%mask2dT(i,j) * US%kg_m3_to_R*US%m_s_to_L_T**2*IOB%p(i-i0,j-j0)
+      do concurrent (j=js:je, i=is:ie)
+        forces%p_surf_full(i,j) = G%mask2dT(i,j) * kg_m3_to_R*m_s_to_L_T**2*IOB%p(i-i0,j-j0)
         forces%p_surf(i,j) = forces%p_surf_full(i,j)
-      enddo ; enddo
+      enddo
     endif
   else
-    do j=js,je ; do i=is,ie
+    do concurrent (j=js:je, i=is:ie)
       forces%p_surf_full(i,j) = 0.0
       forces%p_surf(i,j) = 0.0
-    enddo ; enddo
+    enddo
   endif
   forces%accumulate_p_surf = .true. ! Multiple components may contribute to surface pressure.
 
@@ -900,132 +930,164 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
   wind_stagger = CS%wind_stagger
 #endif
 
-  if (wind_stagger == BGRID_NE) then
-    ! This is necessary to fill in the halo points.
-    taux_at_q(:,:) = 0.0 ; tauy_at_q(:,:) = 0.0
-  endif
-  if (wind_stagger == AGRID) then
-    ! This is necessary to fill in the halo points.
-    taux_at_h(:,:) = 0.0 ; tauy_at_h(:,:) = 0.0
-  endif
-
   ! obtain fluxes from IOB; note the staggering of indices
-  do j=js,je ; do i=is,ie
-    if (associated(IOB%area_berg)) &
+  ! The iceberg fields and the ice rigidity are set on the host.
+  if (associated(IOB%area_berg)) then
+    do j=js,je ; do i=is,ie
       forces%area_berg(i,j) = IOB%area_berg(i-i0,j-j0) * G%mask2dT(i,j)
-
-    if (associated(IOB%mass_berg)) &
+    enddo ; enddo
+  endif
+  if (associated(IOB%mass_berg)) then
+    do j=js,je ; do i=is,ie
       forces%mass_berg(i,j) = US%m_to_Z*US%kg_m3_to_R * IOB%mass_berg(i-i0,j-j0) * G%mask2dT(i,j)
-
-    if (associated(IOB%ice_rigidity)) &
+    enddo ; enddo
+  endif
+  if (associated(IOB%ice_rigidity)) then
+    do j=js,je ; do i=is,ie
       rigidity_at_h(i,j) = US%m_to_L**3*US%Z_to_L*US%T_to_s * IOB%ice_rigidity(i-i0,j-j0) * G%mask2dT(i,j)
-
-    if (wind_stagger == BGRID_NE) then
-      if (associated(IOB%u_flux)) taux_at_q(I,J) = IOB%u_flux(i-i0,j-j0) * stress_conversion
-      if (associated(IOB%v_flux)) tauy_at_q(I,J) = IOB%v_flux(i-i0,j-j0) * stress_conversion
-    elseif (wind_stagger == AGRID) then
-      if (associated(IOB%u_flux)) taux_at_h(i,j) = IOB%u_flux(i-i0,j-j0) * stress_conversion
-      if (associated(IOB%v_flux)) tauy_at_h(i,j) = IOB%v_flux(i-i0,j-j0) * stress_conversion
-    else ! C-grid wind stresses.
-      if (associated(IOB%u_flux)) forces%taux(I,j) = IOB%u_flux(i-i0,j-j0) * stress_conversion
-      if (associated(IOB%v_flux)) forces%tauy(i,J) = IOB%v_flux(i-i0,j-j0) * stress_conversion
-    endif
-
-  enddo ; enddo
+    enddo ; enddo
+  endif
 
   ! surface momentum stress related fields as function of staggering
-  if (wind_stagger == BGRID_NE) then
-    if (G%symmetric) &
-      call fill_symmetric_edges(taux_at_q, tauy_at_q, G%Domain, stagger=BGRID_NE)
-    call pass_vector(taux_at_q, tauy_at_q, G%Domain, stagger=BGRID_NE, halo=1)
+  if (wind_stagger == AGRID) then
+    ! The A-grid wind stresses are found on the device, apart from their halo updates and omega_w2x.
+    do concurrent (j=jsd:jed, i=isd:ied)
+      ! This is necessary to fill in the halo points.
+      taux_at_h(i,j) = 0.0 ; tauy_at_h(i,j) = 0.0
+    enddo
+    if (associated(IOB%u_flux)) then
+      do concurrent (j=js:je, i=is:ie)
+        taux_at_h(i,j) = IOB%u_flux(i-i0,j-j0) * stress_conversion
+      enddo
+    endif
+    if (associated(IOB%v_flux)) then
+      do concurrent (j=js:je, i=is:ie)
+        tauy_at_h(i,j) = IOB%v_flux(i-i0,j-j0) * stress_conversion
+      enddo
+    endif
 
-    do j=js,je ; do I=Isq,Ieq
-      forces%taux(I,j) = 0.0
-      if ((G%mask2dBu(I,J) + G%mask2dBu(I,J-1)) > 0.0) &
-        forces%taux(I,j) = (G%mask2dBu(I,J)*taux_at_q(I,J) + &
-                            G%mask2dBu(I,J-1)*taux_at_q(I,J-1)) / &
-                           (G%mask2dBu(I,J) + G%mask2dBu(I,J-1))
-    enddo ; enddo
-
-    do J=Jsq,Jeq ; do i=is,ie
-      forces%tauy(i,J) = 0.0
-      if ((G%mask2dBu(I,J) + G%mask2dBu(I-1,J)) > 0.0) &
-        forces%tauy(i,J) = (G%mask2dBu(I,J)*tauy_at_q(I,J) + &
-                            G%mask2dBu(I-1,J)*tauy_at_q(I-1,J)) / &
-                           (G%mask2dBu(I,J) + G%mask2dBu(I-1,J))
-    enddo ; enddo
-
-    ! ustar is required for the bulk mixed layer formulation. The background value
-    ! of 0.02 Pa is a relatively small value intended to give reasonable behavior
-    ! in regions of very weak winds.
-
-    do j=js,je ; do i=is,ie
-      tau_mag = 0.0 ; gustiness = CS%gust_const
-      if (((G%mask2dBu(I,J) + G%mask2dBu(I-1,J-1)) + &
-           (G%mask2dBu(I,J-1) + G%mask2dBu(I-1,J))) > 0.0) then
-        tau_mag = sqrt(((G%mask2dBu(I,J)*((taux_at_q(I,J)**2) + (tauy_at_q(I,J)**2)) + &
-            G%mask2dBu(I-1,J-1)*((taux_at_q(I-1,J-1)**2) + (tauy_at_q(I-1,J-1)**2))) + &
-           (G%mask2dBu(I,J-1)*((taux_at_q(I,J-1)**2) + (tauy_at_q(I,J-1)**2)) + &
-            G%mask2dBu(I-1,J)*((taux_at_q(I-1,J)**2) + (tauy_at_q(I-1,J)**2))) ) / &
-          ((G%mask2dBu(I,J) + G%mask2dBu(I-1,J-1)) + (G%mask2dBu(I,J-1) + G%mask2dBu(I-1,J))) )
-        if (CS%read_gust_2d) gustiness = CS%gust(i,j)
-      endif
-      forces%tau_mag(i,j) = US%L_to_Z*(gustiness + tau_mag)
-      forces%ustar(i,j) = sqrt(gustiness*Irho0 + Irho0*tau_mag)
-    enddo ; enddo
-    call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
-  elseif (wind_stagger == AGRID) then
+    !$omp target update from(taux_at_h, tauy_at_h)
     call pass_vector(taux_at_h, tauy_at_h, G%Domain, To_All+Omit_Corners, stagger=AGRID, halo=1)
+    !$omp target update to(taux_at_h, tauy_at_h)
 
-    do j=js,je ; do I=Isq,Ieq
+    do concurrent (j=js:je, I=Isq:Ieq)
       forces%taux(I,j) = 0.0
       if ((G%mask2dT(i,j) + G%mask2dT(i+1,j)) > 0.0) &
         forces%taux(I,j) = (G%mask2dT(i,j)*taux_at_h(i,j) + &
                             G%mask2dT(i+1,j)*taux_at_h(i+1,j)) / &
                            (G%mask2dT(i,j) + G%mask2dT(i+1,j))
-    enddo ; enddo
+    enddo
 
-    do J=Jsq,Jeq ; do i=is,ie
+    do concurrent (J=Jsq:Jeq, i=is:ie)
       forces%tauy(i,J) = 0.0
       if ((G%mask2dT(i,j) + G%mask2dT(i,j+1)) > 0.0) &
         forces%tauy(i,J) = (G%mask2dT(i,j)*tauy_at_h(i,j) + &
                             G%mask2dT(i,J+1)*tauy_at_h(i,j+1)) / &
                            (G%mask2dT(i,j) + G%mask2dT(i,j+1))
-    enddo ; enddo
+    enddo
 
-    do j=js,je ; do i=is,ie
-      gustiness = CS%gust_const
-      if (CS%read_gust_2d .and. (G%mask2dT(i,j) > 0.0)) gustiness = CS%gust(i,j)
-      forces%tau_mag(i,j) = US%L_to_Z*(gustiness + G%mask2dT(i,j) * sqrt((taux_at_h(i,j)**2) + (tauy_at_h(i,j)**2)))
+    do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(gustiness))
+      gustiness = gust_const
+      if (read_gust_2d .and. (G%mask2dT(i,j) > 0.0)) gustiness = CS%gust(i,j)
+      forces%tau_mag(i,j) = L_to_Z*(gustiness + G%mask2dT(i,j) * sqrt((taux_at_h(i,j)**2) + (tauy_at_h(i,j)**2)))
       forces%ustar(i,j) = sqrt(gustiness*Irho0 + Irho0 * G%mask2dT(i,j) * &
                                sqrt((taux_at_h(i,j)**2) + (tauy_at_h(i,j)**2)))
+    enddo
+
+    ! The wind direction is found on the host, with the values of taux_at_h and tauy_at_h that
+    ! their halo update left there.
+    do j=js,je ; do i=is,ie
       forces%omega_w2x(i,j) = atan2(tauy_at_h(i,j), taux_at_h(i,j))
     enddo ; enddo
+    !$omp target update to(forces%omega_w2x)
+
+    !$omp target update from(forces%taux, forces%tauy)
     call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
-  else ! C-grid wind stresses.
-    if (G%symmetric) &
-      call fill_symmetric_edges(forces%taux, forces%tauy, G%Domain)
-    call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
+    !$omp target update to(forces%taux, forces%tauy)
+  else
+    ! The B-grid and C-grid wind stresses are found on the host, where the arrays they set are
+    ! still up to date, and then copied to the device.
+    if (wind_stagger == BGRID_NE) then
+      ! This is necessary to fill in the halo points.
+      taux_at_q(:,:) = 0.0 ; tauy_at_q(:,:) = 0.0
+    endif
 
     do j=js,je ; do i=is,ie
-      taux2 = 0.0
-      if ((G%mask2dCu(I-1,j) + G%mask2dCu(I,j)) > 0.0) &
-        taux2 = (G%mask2dCu(I-1,j)*(forces%taux(I-1,j)**2) + &
-                 G%mask2dCu(I,j)*(forces%taux(I,j)**2)) / (G%mask2dCu(I-1,j) + G%mask2dCu(I,j))
-
-      tauy2 = 0.0
-      if ((G%mask2dCv(i,J-1) + G%mask2dCv(i,J)) > 0.0) &
-        tauy2 = (G%mask2dCv(i,J-1)*(forces%tauy(i,J-1)**2) + &
-                 G%mask2dCv(i,J)*(forces%tauy(i,J)**2)) / (G%mask2dCv(i,J-1) + G%mask2dCv(i,J))
-
-      if (CS%read_gust_2d) then
-        forces%tau_mag(i,j) = US%L_to_Z*(CS%gust(i,j) + sqrt(taux2 + tauy2))
-        forces%ustar(i,j) = sqrt(CS%gust(i,j)*Irho0 + Irho0*sqrt(taux2 + tauy2))
-      else
-        forces%tau_mag(i,j) = US%L_to_Z*(CS%gust_const + sqrt(taux2 + tauy2))
-        forces%ustar(i,j) = sqrt(CS%gust_const*Irho0 + Irho0*sqrt(taux2 + tauy2))
+      if (wind_stagger == BGRID_NE) then
+        if (associated(IOB%u_flux)) taux_at_q(I,J) = IOB%u_flux(i-i0,j-j0) * stress_conversion
+        if (associated(IOB%v_flux)) tauy_at_q(I,J) = IOB%v_flux(i-i0,j-j0) * stress_conversion
+      else ! C-grid wind stresses.
+        if (associated(IOB%u_flux)) forces%taux(I,j) = IOB%u_flux(i-i0,j-j0) * stress_conversion
+        if (associated(IOB%v_flux)) forces%tauy(i,J) = IOB%v_flux(i-i0,j-j0) * stress_conversion
       endif
     enddo ; enddo
+
+    if (wind_stagger == BGRID_NE) then
+      if (G%symmetric) &
+        call fill_symmetric_edges(taux_at_q, tauy_at_q, G%Domain, stagger=BGRID_NE)
+      call pass_vector(taux_at_q, tauy_at_q, G%Domain, stagger=BGRID_NE, halo=1)
+
+      do j=js,je ; do I=Isq,Ieq
+        forces%taux(I,j) = 0.0
+        if ((G%mask2dBu(I,J) + G%mask2dBu(I,J-1)) > 0.0) &
+          forces%taux(I,j) = (G%mask2dBu(I,J)*taux_at_q(I,J) + &
+                              G%mask2dBu(I,J-1)*taux_at_q(I,J-1)) / &
+                             (G%mask2dBu(I,J) + G%mask2dBu(I,J-1))
+      enddo ; enddo
+
+      do J=Jsq,Jeq ; do i=is,ie
+        forces%tauy(i,J) = 0.0
+        if ((G%mask2dBu(I,J) + G%mask2dBu(I-1,J)) > 0.0) &
+          forces%tauy(i,J) = (G%mask2dBu(I,J)*tauy_at_q(I,J) + &
+                              G%mask2dBu(I-1,J)*tauy_at_q(I-1,J)) / &
+                             (G%mask2dBu(I,J) + G%mask2dBu(I-1,J))
+      enddo ; enddo
+
+      ! ustar is required for the bulk mixed layer formulation. The background value
+      ! of 0.02 Pa is a relatively small value intended to give reasonable behavior
+      ! in regions of very weak winds.
+
+      do j=js,je ; do i=is,ie
+        tau_mag = 0.0 ; gustiness = CS%gust_const
+        if (((G%mask2dBu(I,J) + G%mask2dBu(I-1,J-1)) + &
+             (G%mask2dBu(I,J-1) + G%mask2dBu(I-1,J))) > 0.0) then
+          tau_mag = sqrt(((G%mask2dBu(I,J)*((taux_at_q(I,J)**2) + (tauy_at_q(I,J)**2)) + &
+              G%mask2dBu(I-1,J-1)*((taux_at_q(I-1,J-1)**2) + (tauy_at_q(I-1,J-1)**2))) + &
+             (G%mask2dBu(I,J-1)*((taux_at_q(I,J-1)**2) + (tauy_at_q(I,J-1)**2)) + &
+              G%mask2dBu(I-1,J)*((taux_at_q(I-1,J)**2) + (tauy_at_q(I-1,J)**2))) ) / &
+            ((G%mask2dBu(I,J) + G%mask2dBu(I-1,J-1)) + (G%mask2dBu(I,J-1) + G%mask2dBu(I-1,J))) )
+          if (CS%read_gust_2d) gustiness = CS%gust(i,j)
+        endif
+        forces%tau_mag(i,j) = US%L_to_Z*(gustiness + tau_mag)
+        forces%ustar(i,j) = sqrt(gustiness*Irho0 + Irho0*tau_mag)
+      enddo ; enddo
+      call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
+    else ! C-grid wind stresses.
+      if (G%symmetric) &
+        call fill_symmetric_edges(forces%taux, forces%tauy, G%Domain)
+      call pass_vector(forces%taux, forces%tauy, G%Domain, halo=1)
+
+      do j=js,je ; do i=is,ie
+        taux2 = 0.0
+        if ((G%mask2dCu(I-1,j) + G%mask2dCu(I,j)) > 0.0) &
+          taux2 = (G%mask2dCu(I-1,j)*(forces%taux(I-1,j)**2) + &
+                   G%mask2dCu(I,j)*(forces%taux(I,j)**2)) / (G%mask2dCu(I-1,j) + G%mask2dCu(I,j))
+
+        tauy2 = 0.0
+        if ((G%mask2dCv(i,J-1) + G%mask2dCv(i,J)) > 0.0) &
+          tauy2 = (G%mask2dCv(i,J-1)*(forces%tauy(i,J-1)**2) + &
+                   G%mask2dCv(i,J)*(forces%tauy(i,J)**2)) / (G%mask2dCv(i,J-1) + G%mask2dCv(i,J))
+
+        if (CS%read_gust_2d) then
+          forces%tau_mag(i,j) = US%L_to_Z*(CS%gust(i,j) + sqrt(taux2 + tauy2))
+          forces%ustar(i,j) = sqrt(CS%gust(i,j)*Irho0 + Irho0*sqrt(taux2 + tauy2))
+        else
+          forces%tau_mag(i,j) = US%L_to_Z*(CS%gust_const + sqrt(taux2 + tauy2))
+          forces%ustar(i,j) = sqrt(CS%gust_const*Irho0 + Irho0*sqrt(taux2 + tauy2))
+        endif
+      enddo ; enddo
+    endif
+    !$omp target update to(forces%taux, forces%tauy, forces%tau_mag, forces%ustar)
 
   endif   ! endif for wind related fields
 
@@ -1045,6 +1107,8 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
 
   ! sea ice related dynamic fields
   if (associated(IOB%ice_rigidity)) then
+    ! The ice rigidity is added on the host.
+    !$omp target update from(forces%rigidity_ice_u, forces%rigidity_ice_v)
     call pass_var(rigidity_at_h, G%Domain, halo=1)
     do I=is-1,ie ; do j=js,je
       forces%rigidity_ice_u(I,j) = forces%rigidity_ice_u(I,j) + &
@@ -1054,37 +1118,48 @@ subroutine convert_IOB_to_forces(IOB, forces, index_bounds, Time, G, US, CS)
       forces%rigidity_ice_v(i,J) = forces%rigidity_ice_v(i,J) + &
               min(rigidity_at_h(i,j), rigidity_at_h(i,j+1))
     enddo ; enddo
+    !$omp target update to(forces%rigidity_ice_u, forces%rigidity_ice_v)
   endif
 
   if (CS%rigid_sea_ice) then
+    !$omp target update from(forces%p_surf_full)
     call pass_var(forces%p_surf_full, G%Domain, halo=1)
+    !$omp target update to(forces%p_surf_full)
     I_GEarth = 1.0 / CS%g_Earth
     Kv_rho_ice = (CS%Kv_sea_ice / CS%density_sea_ice)
-    do I=is-1,ie ; do j=js,je
+    do concurrent (j=js:je, I=is-1:ie) DO_LOCALITY(local(mass_ice, mass_eff))
       mass_ice = min(forces%p_surf_full(i,j), forces%p_surf_full(i+1,j)) * I_GEarth
       mass_eff = 0.0
-      if (mass_ice > CS%rigid_sea_ice_mass) then
-        mass_eff = (mass_ice - CS%rigid_sea_ice_mass)**2 / (mass_ice + CS%rigid_sea_ice_mass)
+      if (mass_ice > rigid_sea_ice_mass) then
+        mass_eff = (mass_ice - rigid_sea_ice_mass)**2 / (mass_ice + rigid_sea_ice_mass)
       endif
       forces%rigidity_ice_u(I,j) = forces%rigidity_ice_u(I,j) + Kv_rho_ice * mass_eff
-    enddo ; enddo
-    do i=is,ie ; do J=js-1,je
+    enddo
+    do concurrent (J=js-1:je, i=is:ie) DO_LOCALITY(local(mass_ice, mass_eff))
       mass_ice = min(forces%p_surf_full(i,j), forces%p_surf_full(i,j+1)) * I_GEarth
       mass_eff = 0.0
-      if (mass_ice > CS%rigid_sea_ice_mass) then
-        mass_eff = (mass_ice - CS%rigid_sea_ice_mass)**2 / (mass_ice + CS%rigid_sea_ice_mass)
+      if (mass_ice > rigid_sea_ice_mass) then
+        mass_eff = (mass_ice - rigid_sea_ice_mass)**2 / (mass_ice + rigid_sea_ice_mass)
       endif
       forces%rigidity_ice_v(i,J) = forces%rigidity_ice_v(i,J) + Kv_rho_ice * mass_eff
-    enddo ; enddo
+    enddo
   endif
 
   if (CS%allow_flux_adjustments) then
-    ! Apply adjustments to forces
+    ! Apply adjustments to forces, on the host
+    call update_cap_forces_on_host(forces)
     call apply_force_adjustments(G, US, CS, Time, forces)
+    call update_cap_forces_on_device(forces)
   endif
 
 !###  ! Allow for user-written code to alter fluxes after all the above
 !###  call user_alter_mech_forcing(forces, Time, G, CS%urf_CS)
+
+  ! The rest of the cap and the forcing code that it calls still use the mechanical forcing on the host.
+  call update_cap_forces_on_host(forces)
+  !$omp target exit data map(delete: taux_at_h, tauy_at_h)
+  !$omp target exit data map(from: forces%p_surf)
+  call detach_cap_forces_from_device(forces)
 
   call cpu_clock_end(id_clock_forcing)
 end subroutine convert_IOB_to_forces
@@ -1622,6 +1697,10 @@ subroutine surface_forcing_init(Time, G, US, param_file, diag, CS, restore_salt,
 
   call user_revise_forcing_init(param_file, CS%urf_CS)
 
+  ! The control structure and the arrays of it that device code of this module reads stay mapped
+  ! to the device until unmap_forcing_CS_from_device is called.
+  call map_forcing_CS_to_device(CS)
+
   call cpu_clock_end(id_clock_forcing)
 end subroutine surface_forcing_init
 
@@ -1833,6 +1912,65 @@ subroutine unmap_cap_forces_from_device(forces)
   !$omp target exit data map(release: forces%taux) if(associated(forces%taux))
 
 end subroutine unmap_cap_forces_from_device
+
+!> Map the mechanical forcing structure to the device for the device code of convert_IOB_to_forces,
+!! attaching to it the arrays that map_cap_forces_to_device mapped, which copies none of them.
+!! Each call must be paired with a call to detach_cap_forces_from_device.
+subroutine attach_cap_forces_on_device(forces)
+  type(mech_forcing), intent(in) :: forces !< A structure with the driving mechanical forces
+
+  !$omp target enter data map(to: forces)
+  !$omp target enter data map(to: forces%taux) if(associated(forces%taux))
+  !$omp target enter data map(to: forces%tauy) if(associated(forces%tauy))
+  !$omp target enter data map(to: forces%ustar) if(associated(forces%ustar))
+  !$omp target enter data map(to: forces%tau_mag) if(associated(forces%tau_mag))
+  !$omp target enter data map(to: forces%omega_w2x) if(associated(forces%omega_w2x))
+  !$omp target enter data map(to: forces%p_surf_full) if(associated(forces%p_surf_full))
+  !$omp target enter data map(to: forces%rigidity_ice_u) if(associated(forces%rigidity_ice_u))
+  !$omp target enter data map(to: forces%rigidity_ice_v) if(associated(forces%rigidity_ice_v))
+  !$omp target enter data map(to: forces%net_mass_src) if(associated(forces%net_mass_src))
+
+end subroutine attach_cap_forces_on_device
+
+!> Release the mapping of the mechanical forcing structure that attach_cap_forces_on_device made,
+!! leaving its arrays mapped.
+subroutine detach_cap_forces_from_device(forces)
+  type(mech_forcing), intent(in) :: forces !< A structure with the driving mechanical forces
+
+  !$omp target exit data map(release: forces%net_mass_src) if(associated(forces%net_mass_src))
+  !$omp target exit data map(release: forces%rigidity_ice_v) if(associated(forces%rigidity_ice_v))
+  !$omp target exit data map(release: forces%rigidity_ice_u) if(associated(forces%rigidity_ice_u))
+  !$omp target exit data map(release: forces%p_surf_full) if(associated(forces%p_surf_full))
+  !$omp target exit data map(release: forces%omega_w2x) if(associated(forces%omega_w2x))
+  !$omp target exit data map(release: forces%tau_mag) if(associated(forces%tau_mag))
+  !$omp target exit data map(release: forces%ustar) if(associated(forces%ustar))
+  !$omp target exit data map(release: forces%tauy) if(associated(forces%tauy))
+  !$omp target exit data map(release: forces%taux) if(associated(forces%taux))
+  !$omp target exit data map(release: forces)
+
+end subroutine detach_cap_forces_from_device
+
+!> Map to the device the control structure of this module and the arrays of it that the device
+!! code of this module reads.  Its scalars are not read on the device, so that their values there
+!! do not matter.  They stay mapped until unmap_forcing_CS_from_device is called.
+subroutine map_forcing_CS_to_device(CS)
+  type(surface_forcing_CS), pointer :: CS !< The control structure of this module
+
+  !$omp target enter data map(to: CS)
+  !$omp target enter data map(to: CS%gust) if(associated(CS%gust))
+
+end subroutine map_forcing_CS_to_device
+
+!> Unmap from the device the control structure of this module and its arrays that
+!! map_forcing_CS_to_device mapped.
+subroutine unmap_forcing_CS_from_device(CS)
+  type(surface_forcing_CS), pointer :: CS !< The control structure of this module
+
+  if (.not.associated(CS)) return
+  !$omp target exit data map(release: CS%gust) if(associated(CS%gust))
+  !$omp target exit data map(release: CS)
+
+end subroutine unmap_forcing_CS_from_device
 
 !> Map to the device, with their host values, the arrays of a forcing type that
 !! convert_IOB_to_fluxes allocates.  They stay mapped until unmap_cap_fluxes_from_device.
