@@ -455,8 +455,11 @@ subroutine convert_IOB_to_fluxes(IOB, fluxes, index_bounds, Time, valid_time, G,
       enddo ; enddo
       if (CS%adjust_net_srestore_to_zero) then
         if (CS%adjust_net_srestore_by_scaling) then
+          ! The adjustment is done on the device, where fluxes%salt_flux stays mapped.
+          !$omp target update to(fluxes%salt_flux)
           call adjust_area_mean_to_zero(fluxes%salt_flux, G, fluxes%saltFluxGlobalScl, &
-                         unit_scale=US%RZ_T_to_kg_m2s)
+                         unit_scale=US%RZ_T_to_kg_m2s, omp_offload=.true.)
+          !$omp target update from(fluxes%salt_flux)
           fluxes%saltFluxGlobalAdj = 0.
         else
           work_sum(is:ie,js:je) =  G%areaT(is:ie,js:je) * fluxes%salt_flux(is:ie,js:je)
