@@ -1,16 +1,19 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Linear interpolation functions
 module P1M_functions
 
 use regrid_edge_values, only : bound_edge_values, average_discontinuous_edge_values
+use regrid_edge_values, only : bound_edge_values_block, average_discontinuous_edge_values_block
 
 implicit none ; private
 
 ! The following routines are visible to the outside world
 public P1M_interpolation, P1M_boundary_extrapolation
+public P1M_interpolation_block
 
 contains
 
@@ -59,6 +62,47 @@ subroutine P1M_interpolation( N, h, u, edge_values, ppoly_coef, h_neglect, answe
   enddo ! end loop on interior cells
 
 end subroutine P1M_interpolation
+
+!> Linearly interpolate between edge values for a block of columns that each have their own
+!! number of cells, as in P1M_interpolation.
+subroutine P1M_interpolation_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_values, &
+                                   nc, ppoly_coef, h_neglect, answer_date)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)    !< True for the columns to work on
+  integer, intent(in)    :: nk                !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)       !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max             !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: h(nib,njb,nk)     !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)     !< cell average properties [A]
+  real,    intent(inout) :: edge_values(nib,njb,nk,2) !< Potentially modified edge values [A]
+  integer, intent(in)    :: nc                !< The number of coefficients in ppoly_coef, at least 2
+  real,    intent(inout) :: ppoly_coef(nib,njb,nk,nc) !< Potentially modified
+                                              !! piecewise polynomial coefficients, mainly [A]
+  real,    intent(in)    :: h_neglect         !< A negligibly small width [H]
+  integer, optional, intent(in) :: answer_date !< The vintage of the expressions to use
+
+  ! Local variables
+  real    :: u0_l, u0_r   ! edge values (left and right) [A]
+  integer :: ii, jj, k
+
+  call bound_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_values, &
+                               h_neglect, answer_date=answer_date)
+
+  call average_discontinuous_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, edge_values)
+
+  do concurrent (k=1:n0max, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k <= n0(ii,jj))) &
+      DO_LOCALITY(local(u0_l, u0_r))
+    u0_l = edge_values(ii,jj,k,1)
+    u0_r = edge_values(ii,jj,k,2)
+
+    ppoly_coef(ii,jj,k,1) = u0_l
+    ppoly_coef(ii,jj,k,2) = u0_r - u0_l
+  enddo
+
+end subroutine P1M_interpolation_block
 
 !> Interpolation by linear polynomials within boundary cells
 !!

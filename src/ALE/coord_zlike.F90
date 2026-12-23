@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Regrid columns for a z-like coordinate (z-star, z-level)
 module coord_zlike
@@ -24,6 +25,7 @@ type, public :: zlike_CS ; private
 end type zlike_CS
 
 public init_coord_zlike, set_zlike_params, build_zstar_column, end_coord_zlike
+public build_zstar_block
 
 contains
 
@@ -144,5 +146,86 @@ subroutine build_zstar_column(CS, depth, total_thickness, zInterface, &
   endif
 
 end subroutine build_zstar_column
+
+!> Builds a z* coordinate with a minimum thickness for each column of a block, as in build_zstar_column
+!! without a rigid top or an original surface height, with the interfaces in the last array index.
+subroutine build_zstar_block(CS, nib, njb, iie, jje, do_ij, depth, total_thickness, zInterface, zScale)
+  type(zlike_CS), intent(in) :: CS  !< Coordinate control structure
+  integer,        intent(in) :: nib !< The first dimension of the block arrays
+  integer,        intent(in) :: njb !< The second dimension of the block arrays
+  integer,        intent(in) :: iie !< The number of columns of this block in the first dimension
+  integer,        intent(in) :: jje !< The number of columns of this block in the second dimension
+  logical, dimension(nib,njb),         intent(in)    :: do_ij  !< True for the columns to work on
+  real,    dimension(nib,njb),         intent(in)    :: depth  !< Depth of ocean bottom (positive downward
+                                                   !! in the output units), units may be [Z ~> m] or [H ~> m or kg m-2]
+  real,    dimension(nib,njb),         intent(in)    :: total_thickness !< Column thickness (positive definite in
+                                                   !! the same units as depth) [Z ~> m] or [H ~> m or kg m-2]
+  real,    dimension(nib,njb,CS%nk+1), intent(inout) :: zInterface !< Absolute positions of interfaces (in the same
+                                                   !! units as depth) [Z ~> m] or [H ~> m or kg m-2]
+  real, optional,                      intent(in)    :: zScale !< Scaling factor from the target coordinate
+                                                    !! resolution in Z to desired units for zInterface, perhaps
+                                                    !! Z_to_H, often [nondim] or [H Z-1 ~> 1 or kg m-3]
+  ! Local variables
+  real :: eta   ! Free surface height [Z ~> m] or [H ~> m or kg m-2]
+  real :: stretching(nib,njb) ! A stretching factor for the coordinate [nondim]
+  real :: min_thickness(nib,njb) ! The minimum layer thickness [Z ~> m] or [H ~> m or kg m-2]
+  real :: dh, z0_top, z_scale ! Thicknesses or heights [Z ~> m] or [H ~> m or kg m-2]
+  real :: CS_min_thickness ! A copy of CS%min_thickness [Z ~> m] or [H ~> m or kg m-2]
+  real :: resolution(CS%nk) ! A copy of CS%coordinateResolution [Z ~> m]
+  integer :: k, nk, ii, jj
+
+  z_scale = 1.0 ; if (present(zScale)) z_scale = zScale
+  nk = CS%nk ; CS_min_thickness = CS%min_thickness
+  do k=1,nk ; resolution(k) = CS%coordinateResolution(k) ; enddo
+  ! TODO: An ice shelf needs per-column z0_top and eta, from z_rigid_top and eta_orig block arguments, as in
+  ! build_zstar_column.
+  z0_top = 0.
+
+  !$omp target enter data map(to: resolution) map(alloc: stretching, min_thickness)
+
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(eta))
+    min_thickness(ii,jj) = min( CS_min_thickness, total_thickness(ii,jj)/real(nk) )
+
+    ! Position of free-surface
+    eta = total_thickness(ii,jj) - depth(ii,jj)
+
+    ! Conventional z* coordinate:
+    !   z* = (z-eta) / stretching   where stretching = (H+eta)/H
+    !   z = eta + stretching * z*
+    ! The above gives z*(z=eta) = 0, z*(z=-H) = -H.
+    stretching(ii,jj) = total_thickness(ii,jj) / ( depth(ii,jj) + z0_top )
+
+    ! Integrate down from the top for a notional new grid, ignoring topography
+    zInterface(ii,jj,1) = eta
+  enddo
+  ! TODO: Columns under an ice shelf need the rigid-top (new_zstar_def) loop of build_zstar_column in place
+  ! of the loops below.
+  do concurrent (jj=1:jje)
+    do k = 1,nk
+      do concurrent (ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(dh))
+        dh = stretching(ii,jj) * resolution(k)*z_scale ! Notional grid spacing
+        zInterface(ii,jj,k+1) = zInterface(ii,jj,k) - dh
+      enddo
+    enddo
+  enddo
+
+  ! Integrating up from the bottom adjusting interface position to accommodate
+  ! inflating layers without disturbing the interface above
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    zInterface(ii,jj,nk+1) = -depth(ii,jj)
+  enddo
+  do concurrent (jj=1:jje)
+    do k = nk,1,-1
+      do concurrent (ii=1:iie, do_ij(ii,jj))
+        if ( zInterface(ii,jj,k) < (zInterface(ii,jj,k+1) + min_thickness(ii,jj)) ) then
+          zInterface(ii,jj,k) = zInterface(ii,jj,k+1) + min_thickness(ii,jj)
+        endif
+      enddo
+    enddo
+  enddo
+
+  !$omp target exit data map(release: resolution, stretching, min_thickness)
+
+end subroutine build_zstar_block
 
 end module coord_zlike

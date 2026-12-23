@@ -2,6 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
+#include "do_concurrent_compat.h"
+
 !> Functions and routines to take area, volume, mass-weighted, layerwise, zonal or meridional means
 module MOM_spatial_means
 
@@ -517,20 +519,31 @@ function global_mass_int_EFP(h, G, GV, var, on_PE_only, scale, unscale)
   if (present(unscale)) then ; scalefac = unscale * scalefac
   elseif (present(scale)) then ; scalefac = scale * scalefac ; endif
 
-  tmpForSum(:,:) = 0.0
+  !$omp target enter data map(alloc: tmpForSum)
   if (present(var)) then
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      tmpForSum(i,j) = tmpForSum(i,j) + var(i,j,k) * &
-                ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do concurrent (i=is:ie)
+        tmpForSum(i,j) = 0.0
+      enddo
+      do k=1,nz ; do concurrent (i=is:ie)
+        tmpForSum(i,j) = tmpForSum(i,j) + var(i,j,k) * &
+                  ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
+      enddo ; enddo
+    enddo
   else
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      tmpForSum(i,j) = tmpForSum(i,j) + &
-                ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je) DO_LOCALITY(local(k))
+      do concurrent (i=is:ie)
+        tmpForSum(i,j) = 0.0
+      enddo
+      do k=1,nz ; do concurrent (i=is:ie)
+        tmpForSum(i,j) = tmpForSum(i,j) + &
+                  ((scalefac * h(i,j,k)) * (G%areaT(i,j) * G%mask2dT(i,j)))
+      enddo ; enddo
+    enddo
   endif
 
   global_mass_int_EFP = reproducing_sum_EFP(tmpForSum, isr, ier, jsr, jer, only_on_PE=on_PE_only)
+  !$omp target exit data map(delete: tmpForSum)
 
 end function global_mass_int_EFP
 
@@ -738,7 +751,7 @@ subroutine global_j_mean(array, j_mean, G, mask, scale, tmp_scale, unscale)
 end subroutine global_j_mean
 
 !> Adjust 2d array such that area mean is zero without moving the zero contour
-subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
+subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale, omp_offload)
   type(ocean_grid_type),            intent(in)    :: G       !< Grid structure
   real, dimension(SZI_(G),SZJ_(G)), intent(inout) :: array   !< 2D array to be adjusted in  arbitrary units [a],
                                                              !! or arbitrary rescaled units [A ~> a] if unscale
@@ -752,6 +765,11 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
                                                              !! units to enable the use of the reproducing sums.
                                                              !! Here unit_scale and unscale are synonymous, but unscale
                                                              !! is preferred and takes precedence if both are present.
+  logical,                optional, intent(in)    :: omp_offload !< If present and true, array is present on the
+                                                             !! device and is adjusted there, and only the area
+                                                             !! integrals come back to the host.  The caller must copy
+                                                             !! array to and from the device as needed.  G%areaT must
+                                                             !! also be present.  The default is false.
   ! Local variables
   ! In the following comments, [A ~> a] is used to indicate the arbitrary, possibly rescaled units of the
   ! input array while [a] indicates the unscaled (e.g., mks) units that can be used with the reproducing sums
@@ -763,7 +781,10 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
   real :: scalefac  ! A scaling factor for the variable [a A-1 ~> 1]
   real :: areaIntPosVals, areaIntNegVals ! The global area integral of the positive and negative values [m2 a]
   real :: posScale, negScale ! The scaling factor to apply to positive or negative values [nondim]
+  logical :: use_device ! If true, the loops over the domain run on the device.
   integer :: i,j
+
+  use_device = .false. ; if (present(omp_offload)) use_device = omp_offload
 
   scalefac = 1.0
   if (present(unscale)) then ; scalefac = unscale
@@ -772,6 +793,11 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
   ! areaXposVals(:,:) = 0.  ! This zeros out halo points.
   ! areaXnegVals(:,:) = 0.  ! This zeros out halo points.
 
+  ! When these arrays are present on the device, the reproducing sums below also add up the
+  ! values in areaXposVals and areaXnegVals there, from their device copies.
+  !$omp target enter data map(alloc: posVals, negVals, areaXposVals, areaXnegVals) if(use_device)
+
+  !$omp target teams distribute parallel do collapse(2) if(target: use_device)
   do j=G%jsc,G%jec ; do i=G%isc,G%iec
     posVals(i,j) = max(0., array(i,j))
     areaXposVals(i,j) = G%areaT(i,j) * posVals(i,j)
@@ -790,17 +816,21 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
   if ((areaIntPosVals>0.).and.(areaIntNegVals<0.)) then ! Only adjust if possible
     if (areaIntPosVals>-areaIntNegVals) then ! Scale down positive values
       posScale = - areaIntNegVals / areaIntPosVals
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
       do j=G%jsc,G%jec ; do i=G%isc,G%iec
         array(i,j) = (posScale * posVals(i,j)) + negVals(i,j)
       enddo ; enddo
     elseif (areaIntPosVals<-areaIntNegVals) then ! Scale down negative values
       negScale = - areaIntPosVals / areaIntNegVals
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
       do j=G%jsc,G%jec ; do i=G%isc,G%iec
         array(i,j) = posVals(i,j) + (negScale * negVals(i,j))
       enddo ; enddo
     endif
   endif
   if (present(scaling)) scaling = posScale - negScale
+
+  !$omp target exit data map(delete: posVals, negVals, areaXposVals, areaXnegVals) if(use_device)
 
 end subroutine adjust_area_mean_to_zero
 
@@ -862,38 +892,44 @@ subroutine array_global_min_max(tr_array, G, nk, g_min, g_max, &
     valid_PE = .false.
     itmax = 0 ; jtmax = 0 ; ktmax = 0 ; ijk_loc_max = 0
     itmin = 0 ; jtmin = 0 ; ktmin = 0 ; ijk_loc_min = 0
-    do k=1,nk ; do j=jsc,jec ; do i=isc,iec ; if (G%mask2dT(i,j) > 0.0) then
-      valid_PE = .true.
-      if (tr_array(i,j,k) > tmax) then
-        tmax = tr_array(i,j,k)
-        itmax = i ; jtmax = j ; ktmax = k
-        ijk_loc_max = ijk_loc(i, j, k, nk, G%HI)
-      elseif ((tr_array(i,j,k) == tmax) .and. (k <= ktmax)) then
-        ijk_loc_here = ijk_loc(i, j, k, nk, G%HI)
-        if (ijk_loc_here > ijk_loc_max) then
-          itmax = i ; jtmax = j ; ktmax = k
-          ijk_loc_max = ijk_loc_here
-        endif
+    do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, G%mask2dT(i,j) > 0.0) &
+        DO_LOCALITY(reduce(max: tmax) reduce(min: tmin) reduce(.or.: valid_PE))
+      valid_PE = valid_PE .or. (G%mask2dT(i,j) > 0.0)
+      tmax = max(tmax, tr_array(i,j,k))
+      tmin = min(tmin, tr_array(i,j,k))
+    enddo
+    ! Of the cells with an extreme value, the one with the largest ijk_loc is in the uppermost
+    ! such layer, so it is the cell that a serial search in k, j, i order with ties broken by
+    ! ijk_loc would pick.
+    do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, G%mask2dT(i,j) > 0.0) &
+        DO_LOCALITY(reduce(max: ijk_loc_max, ijk_loc_min))
+      if (tr_array(i,j,k) == tmax) ijk_loc_max = max(ijk_loc_max, ijk_loc(i, j, k, nk, G%HI))
+      if (tr_array(i,j,k) == tmin) ijk_loc_min = max(ijk_loc_min, ijk_loc(i, j, k, nk, G%HI))
+    enddo
+    do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, G%mask2dT(i,j) > 0.0) &
+        DO_LOCALITY(local(ijk_loc_here)) &
+        DO_LOCALITY(reduce(max: itmax, jtmax, ktmax, itmin, jtmin, ktmin))
+      ijk_loc_here = ijk_loc(i, j, k, nk, G%HI)
+      if (ijk_loc_here == ijk_loc_max) then
+        itmax = max(itmax, i) ; jtmax = max(jtmax, j) ; ktmax = max(ktmax, k)
       endif
-      if (tr_array(i,j,k) < tmin) then
-        tmin = tr_array(i,j,k)
-        itmin = i ; jtmin = j ; ktmin = k
-        ijk_loc_min = ijk_loc(i, j, k, nk, G%HI)
-      elseif ((tr_array(i,j,k) == tmin) .and. (k <= ktmin)) then
-        ijk_loc_here = ijk_loc(i, j, k, nk, G%HI)
-        if (ijk_loc_here > ijk_loc_min) then
-          itmin = i ; jtmin = j ; ktmin = k
-          ijk_loc_min = ijk_loc_here
-        endif
+      if (ijk_loc_here == ijk_loc_min) then
+        itmin = max(itmin, i) ; jtmin = max(jtmin, j) ; ktmin = max(ktmin, k)
       endif
-    endif ; enddo ; enddo ; enddo
+    enddo
   else
     ! Only the maximum and minimum values are needed, and not their positions.
-    do k=1,nk ; do j=jsc,jec ; do i=isc,iec ; if (G%mask2dT(i,j) > 0.0) then
-      if (tr_array(i,j,k) > tmax) tmax = tr_array(i,j,k)
-      if (tr_array(i,j,k) < tmin) tmin = tr_array(i,j,k)
-    endif ; enddo ; enddo ; enddo
+    do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, G%mask2dT(i,j) > 0.0) &
+        DO_LOCALITY(reduce(max: tmax) reduce(min: tmin))
+      tmax = max(tmax, tr_array(i,j,k))
+      tmin = min(tmin, tr_array(i,j,k))
+    enddo
   endif
+
+  ! A serial search keeps the first of several extreme values that compare as equal, and these
+  ! differ only if they are zeros of opposite sign.
+  if (tmax == 0.0) tmax = first_zero(tr_array, G, nk)
+  if (tmin == 0.0) tmin = first_zero(tr_array, G, nk)
 
   ! Find the global maximum and minimum tracer values.
   g_max = tmax ; g_min = tmin
@@ -957,14 +993,47 @@ subroutine array_global_min_max(tr_array, G, nk, g_min, g_max, &
 
 end subroutine array_global_min_max
 
+!> Return the first element of tr_array, 0.0 or -0.0, that equals zero in a serial search over
+!! the ocean points in k, j, i order.
+function first_zero(tr_array, G, nk)
+  integer,                             intent(in) :: nk       !< The number of vertical levels
+  type(ocean_grid_type),               intent(in) :: G        !< The ocean's grid structure
+  real, dimension(SZI_(G),SZJ_(G),nk), intent(in) :: tr_array !< The tracer array to search in
+                                                              !! arbitrary concentration units [CU ~> conc]
+  real :: first_zero  !< The first zero element of tr_array [CU ~> conc]
+
+  ! Local variables
+  real    :: zero(1)  ! A copy of the first zero element of tr_array [CU ~> conc]
+  integer :: n_first  ! The position in the search order of the first zero element
+  integer :: ni       ! The number of points in the i-direction on this PE [nondim]
+  integer :: nj       ! The number of points in the j-direction on this PE [nondim]
+  integer :: i, j, k, isc, iec, jsc, jec
+
+  isc = G%isc ; iec = G%iec ; jsc = G%jsc ; jec = G%jec
+  ni = iec - isc + 1 ; nj = jec - jsc + 1
+
+  n_first = huge(n_first)
+  do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, G%mask2dT(i,j) > 0.0) DO_LOCALITY(reduce(min: n_first))
+    if (tr_array(i,j,k) == 0.0) n_first = min(n_first, (i-isc) + ni*((j-jsc) + nj*(k-1)))
+  enddo
+  ! zero is an array, not a scalar, so that the value written on the device is copied back to the host.
+  zero(1) = 0.0
+  do concurrent (k=1:nk, j=jsc:jec, i=isc:iec, (i-isc) + ni*((j-jsc) + nj*(k-1)) == n_first)
+    zero(1) = tr_array(i,j,k)
+  enddo
+  first_zero = zero(1)
+
+end function first_zero
+
 ! Return a positive integer encoding the rotationally invariant global position of a tracer cell
-function ijk_loc(i, j, k, nk, HI)
+pure function ijk_loc(i, j, k, nk, HI)
   integer,              intent(in) :: i   !< Local i-index
   integer,              intent(in) :: j   !< Local j-index
   integer,              intent(in) :: k   !< Local k-index
   integer,              intent(in) :: nk  !< Range of k-index, used to pick out a low-k position.
   type(hor_index_type), intent(in) :: HI  !< Horizontal index ranges
   integer :: ijk_loc  ! An integer encoding the cell position in the global grid.
+  !$omp declare target
 
   ! Local variables
   integer :: ig, jg  ! Global index values with a global computational domain start value of 1.

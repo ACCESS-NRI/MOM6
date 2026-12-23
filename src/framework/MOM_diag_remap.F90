@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> provides runtime remapping of diagnostics to z star, sigma and
 !! rho vertical coordinates.
@@ -44,14 +45,18 @@ use MOM_verticalGrid,     only : verticalGrid_type
 use MOM_EOS,              only : EOS_type
 use MOM_remapping,        only : remapping_CS, initialize_remapping, remapping_core_h
 use MOM_remapping,        only : interpolate_column, reintegrate_column
+use MOM_remapping,        only : remapping_block_supported, remapping_core_h_block
+use MOM_remapping,        only : intersect_src_tgt_grids_block, reintegrate_column_block
 use MOM_regridding,       only : regridding_CS, initialize_regridding, end_regridding
 use MOM_regridding,       only : set_regrid_params, get_regrid_size
 use MOM_regridding,       only : getCoordinateInterfaces, set_h_neglect, set_dz_neglect
 use MOM_regridding,       only : get_zlike_CS, get_sigma_CS, get_rho_CS
+use MOM_regridding,       only : regridding_block_supported
 use regrid_consts,        only : coordinateMode
 use coord_zlike,          only : build_zstar_column
+use coord_zlike,          only : build_zstar_block
 use coord_sigma,          only : build_sigma_column
-use coord_rho,            only : build_rho_column
+use coord_rho,            only : build_rho_block
 
 
 implicit none ; private
@@ -61,6 +66,7 @@ implicit none ; private
 public diag_remap_ctrl
 public diag_remap_init, diag_remap_end, diag_remap_update, diag_remap_do_remap
 public diag_remap_configure_axes, diag_remap_axes_configured
+public diag_remap_uses_blocks, diag_remap_fields_use_blocks
 public diag_remap_calc_hmask
 public diag_remap_get_axes_info, diag_remap_set_active
 public diag_remap_diag_registration_closed
@@ -99,6 +105,8 @@ type :: diag_remap_ctrl
                               !! to use for remapping.  Values below 20190101 recover
                               !! the answers from 2018, while higher values use more
                               !! robust forms of the same remapping expressions.
+  integer :: niblock = 0      !< The i block size of the block grid calculations, or 0 for the full extent
+  integer :: njblock = 0      !< The j block size of the block grid calculations, or 0 for the full extent
 
 end type diag_remap_ctrl
 
@@ -142,6 +150,7 @@ end subroutine diag_remap_init
 subroutine diag_remap_end(remap_cs)
   type(diag_remap_ctrl), intent(inout) :: remap_cs !< Diag remapping control structure
 
+  !$omp target exit data map(delete: remap_cs%h)
   if (allocated(remap_cs%h)) deallocate(remap_cs%h)
 
   remap_cs%configured = .false.
@@ -187,6 +196,13 @@ subroutine diag_remap_configure_axes(remap_cs, G, GV, US, param_file)
 
   ! Local variables
   character(len=40)  :: mod  = "MOM_diag_remap" ! This module's name.
+#ifdef __NVCOMPILER_OPENMP_GPU
+  integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
+  integer, parameter :: default_njblock = 0  ! Default j block size for the block calculations
+#else
+  integer, parameter :: default_niblock = 0  ! Default i block size for the block calculations
+  integer, parameter :: default_njblock = 1  ! Default j block size for the block calculations
+#endif
   character(len=8)   :: units
   character(len=34)  :: longname
   real, allocatable, dimension(:) :: &
@@ -198,6 +214,12 @@ subroutine diag_remap_configure_axes(remap_cs, G, GV, US, param_file)
   call initialize_regridding(remap_cs%regrid_cs, G, GV, US, GV%max_depth, param_file, mod, &
            trim(remap_cs%vertical_coord_name), "DIAG_COORD", trim(remap_cs%diag_coord_name))
   call set_regrid_params(remap_cs%regrid_cs, min_thickness=0., integrate_downward_for_e=.false.)
+
+  ! The diagnostic grids use the same block sizes as the ALE regridding, which logs them.
+  call get_param(param_file, mod, "ALE_NIBLOCK", remap_cs%niblock, &
+                 default=default_niblock, layoutParam=.true., do_not_log=.true.)
+  call get_param(param_file, mod, "ALE_NJBLOCK", remap_cs%njblock, &
+                 default=default_njblock, layoutParam=.true., do_not_log=.true.)
 
   remap_cs%nz = get_regrid_size(remap_cs%regrid_cs)
 
@@ -266,7 +288,7 @@ end function
 !! height or layer thicknesses changes. In the case of density-based
 !! coordinates then technically we should also regenerate the
 !! target grid whenever T/S change.
-subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_target)
+subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_target, on_device)
   type(diag_remap_ctrl),   intent(inout) :: remap_cs !< Diagnostic coordinate control structure
   type(ocean_grid_type),   pointer    :: G  !< The ocean's grid type
   type(verticalGrid_type), intent(in) :: GV !< ocean vertical grid structure
@@ -282,6 +304,9 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
   real, dimension(SZI_(G),SZJ_(G),remap_cs%nz), &
                         intent(inout) :: h_target  !< The new diagnostic thicknesses in [H ~> m or kg m-2]
                                             !! or [Z ~> m], depending on the value of remap_cs%Z_based_coord
+  logical, optional,    intent(in)    :: on_device !< If true, h, T and S are current on the device, and
+                                            !! the grids that diag_remap_uses_blocks accepts are built
+                                            !! from the device copies.  The others use the host copies.
 
   ! Local variables
   real, dimension(remap_cs%nz + 1) :: zInterfaces ! Interface positions [H ~> m or kg m-2] or [Z ~> m]
@@ -290,6 +315,7 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
   real :: h_tot(SZI_(G),SZJ_(G))        ! The total thickness of the water column [H ~> m or kg m-2] or [Z ~> m]
   real :: Z_unit_scale   ! A conversion factor from Z-units the internal work units in this routine,
                          ! in units of [H Z-1 ~> 1 or kg m-3] or [nondim], depending on remap_cs%Z_based_coord.
+  logical :: use_device_copy ! If true, build the grid from the device copies of h, T and S
   integer :: i, j, k, is, ie, js, je, nz
 
   ! Note that coordinateMode('LAYER') is never 'configured' so will always return here.
@@ -319,6 +345,14 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
                               answer_date=remap_cs%answer_date, &
                               h_neglect=h_neglect, h_neglect_edge=h_neglect_edge)
     remap_cs%initialized = .true.
+  endif
+
+  use_device_copy = .false.
+  if (present(on_device)) use_device_copy = on_device .and. diag_remap_uses_blocks(remap_cs)
+  if (use_device_copy .or. (remap_cs%vertical_coord == coordinateMode('RHO'))) then
+    call diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, bottom_depth, h_target, &
+                                 Z_unit_scale, h_neglect, h_neglect_edge, use_device_copy)
+    return
   endif
 
   ! Calculate the total thickness of the water column, if it is needed,
@@ -358,14 +392,6 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
                               bottom_depth(i,j), h_tot(i,j), zInterfaces)
       do k=1,nz ; h_target(i,j,k) = zInterfaces(K) - zInterfaces(K+1) ; enddo
     endif ; enddo ; enddo
-  elseif (remap_cs%vertical_coord == coordinateMode('RHO')) then
-    do j=js-1,je+1 ; do i=is-1,ie+1 ; if (G%mask2dT(i,j) > 0.0) then
-      ! This function call can work with 5 arguments in units of [Z ~> m] or [H ~> kg m-2].
-      call build_rho_column(get_rho_CS(remap_cs%regrid_cs), GV%ke, &
-                            bottom_depth(i,j), h(i,j,:), T(i,j,:), S(i,j,:), &
-                            eqn_of_state, zInterfaces, h_neglect=h_neglect, h_neglect_edge=h_neglect_edge)
-      do k=1,nz ; h_target(i,j,k) = zInterfaces(K) - zInterfaces(K+1) ; enddo
-    endif ; enddo ; enddo
   elseif (remap_cs%vertical_coord == coordinateMode('HYCOM1')) then
     call MOM_error(FATAL,"diag_remap_update: HYCOM1 coordinate not coded for diagnostics yet!")
 !    do j=js-1,je+1 ; do i=is-1,ie+1 ; if (G%mask2dT(i,j) > 0.0) then
@@ -374,12 +400,155 @@ subroutine diag_remap_update(remap_cs, G, GV, US, h, T, S, eqn_of_state, h_targe
 !      do k=1,nz ; h_target(i,j,k) = zInterfaces(K) - zInterfaces(K+1) ; enddo
 !    endif ; enddo ; enddo
   endif
+  !$omp target update to(h_target)
 
 end subroutine diag_remap_update
 
+!> Returns true if diag_remap_update can build this diagnostic grid from the device copies of the state
+logical function diag_remap_uses_blocks(remap_cs)
+  type(diag_remap_ctrl), intent(in) :: remap_cs !< Diagnostic coordinate control structure
+
+  diag_remap_uses_blocks = .false.
+  if (remap_cs%Z_based_coord) return
+  if (.not.regridding_block_supported(remap_cs%regrid_cs)) return
+  if (remap_cs%vertical_coord == coordinateMode('RHO')) then
+    diag_remap_uses_blocks = .true.
+  elseif (remap_cs%vertical_coord == coordinateMode('ZSTAR')) then
+    ! The block version only uses the explicit vertical sums for the total thicknesses.
+    diag_remap_uses_blocks = (remap_cs%answer_date >= 20240201)
+  endif
+end function diag_remap_uses_blocks
+
+!> Returns true if diag_remap_do_remap and vertically_reintegrate_diag_field work in blocks of columns,
+!! with the device copies of the fields, when they are told that the fields are current on the device.
+logical function diag_remap_fields_use_blocks(remap_cs)
+  type(diag_remap_ctrl), intent(in) :: remap_cs !< Diagnostic coordinate control structure
+
+  diag_remap_fields_use_blocks = remapping_block_supported(remap_cs%remap_cs)
+end function diag_remap_fields_use_blocks
+
+!> Build a ZSTAR or RHO diagnostic grid in blocks of columns.
+subroutine diag_remap_update_block(remap_cs, G, GV, h, T, S, eqn_of_state, bottom_depth, h_target, &
+                                   Z_unit_scale, h_neglect, h_neglect_edge, on_device)
+  type(diag_remap_ctrl),   intent(in)    :: remap_cs !< Diagnostic coordinate control structure
+  type(ocean_grid_type),   intent(in)    :: G  !< The ocean's grid type
+  type(verticalGrid_type), intent(in)    :: GV !< ocean vertical grid structure
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(in)    :: h  !< New thickness [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(in)    :: T  !< New temperatures [C ~> degC]
+  real, dimension(SZI_(G),SZJ_(G),SZK_(GV)), &
+                           intent(in)    :: S  !< New salinities [S ~> ppt]
+  type(EOS_type),          intent(in)    :: eqn_of_state !< The equation of state
+  real, dimension(SZI_(G),SZJ_(G)), &
+                           intent(in)    :: bottom_depth !< The depth of the bathymetry [H ~> m or kg m-2]
+  real, dimension(SZI_(G),SZJ_(G),remap_cs%nz), &
+                           intent(inout) :: h_target  !< The new diagnostic thicknesses [H ~> m or kg m-2]
+  real,                    intent(in)    :: Z_unit_scale !< A conversion factor from Z-units to thickness
+                                                      !! units [H Z-1 ~> 1 or kg m-3]
+  real,                    intent(in)    :: h_neglect !< A negligible thickness [H ~> m or kg m-2]
+  real,                    intent(in)    :: h_neglect_edge !< A negligible thickness for edge values
+                                                      !! [H ~> m or kg m-2]
+  logical,                 intent(in)    :: on_device !< If true, h, T and S are current on the device.
+                                                      !! Otherwise the host copies are used, which only
+                                                      !! works for RHO.
+  ! Local variables
+  real, allocatable :: h_b(:,:,:)  ! Layer thicknesses in the block [H ~> m or kg m-2]
+  real, allocatable :: T_b(:,:,:)  ! Temperatures in the block [C ~> degC]
+  real, allocatable :: S_b(:,:,:)  ! Salinities in the block [S ~> ppt]
+  real, allocatable :: zI(:,:,:)   ! Interface positions in the block [H ~> m or kg m-2]
+  real, allocatable :: depth_b(:,:) ! The bottom depths in the block [H ~> m or kg m-2]
+  real, allocatable :: h_tot(:,:)  ! The total thicknesses of the columns in the block [H ~> m or kg m-2]
+  logical, allocatable :: do_ij(:,:) ! True for the ocean columns of the block
+  logical :: is_rho     ! True for the RHO coordinate, and false for ZSTAR
+  logical :: not_found  ! An error flag from build_rho_block
+  integer :: nii, njj, nz, nzt, is, ie, js, je, isb, ieb, jsb, jeb, iie, jje, i, j, k, ii, jj
+
+  is = G%isc-1 ; ie = G%iec+1 ; js = G%jsc-1 ; je = G%jec+1
+  nz = GV%ke ; nzt = remap_cs%nz
+  nii = remap_cs%niblock ; if (nii == 0) nii = ie - is + 1
+  njj = remap_cs%njblock ; if (njj == 0) njj = je - js + 1
+  is_rho = (remap_cs%vertical_coord == coordinateMode('RHO'))
+
+  allocate(h_b(nii,njj,nz), T_b(nii,njj,nz), S_b(nii,njj,nz), zI(nii,njj,nzt+1))
+  allocate(depth_b(nii,njj), h_tot(nii,njj), do_ij(nii,njj))
+  !$omp target enter data map(to: bottom_depth) map(alloc: h_target)
+  !$omp target enter data map(to: h) if(on_device)
+  ! T and S are only on the device within some routines, so they are copied here when they are not.
+  !$omp target enter data map(to: T, S) if(is_rho .and. on_device)
+  !$omp target enter data map(alloc: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
+
+  do concurrent (k=1:nzt, j=G%jsd:G%jed, i=G%isd:G%ied)
+    h_target(i,j,k) = 0.0
+  enddo
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do_ij(ii,jj) = (G%mask2dT(i,j) > 0.0)
+      depth_b(ii,jj) = bottom_depth(i,j)
+      h_tot(ii,jj) = 0.0
+    enddo
+    if (is_rho) then
+      ! The densities are found for all of the columns in the block, so all of T and S are copied.
+      if (on_device) then
+        do concurrent (k=1:nz, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+          i = isb + ii - 1 ; j = jsb + jj - 1
+          h_b(ii,jj,k) = h(i,j,k) ; T_b(ii,jj,k) = T(i,j,k) ; S_b(ii,jj,k) = S(i,j,k)
+        enddo
+      else
+        do k=1,nz ; do jj=1,jje ; do ii=1,iie
+          i = isb + ii - 1 ; j = jsb + jj - 1
+          h_b(ii,jj,k) = h(i,j,k) ; T_b(ii,jj,k) = T(i,j,k) ; S_b(ii,jj,k) = S(i,j,k)
+        enddo ; enddo ; enddo
+        !$omp target update to(h_b, T_b, S_b)
+      endif
+      call build_rho_block(get_rho_CS(remap_cs%regrid_cs), nii, njj, iie, jje, do_ij, nz, depth_b, &
+                           h_b, T_b, S_b, eqn_of_state, zI, h_neglect, h_neglect_edge, not_found)
+      if (not_found) call MOM_error(FATAL, "diag_remap_update: Could not find a target coordinate in "//&
+          "get_polynomial_coordinate.  This is caused by an inconsistent interpolant (perhaps not "//&
+          "monotonically increasing).")
+    else
+      ! Avoid using sum to have a specific order for the vertical sums.
+      do concurrent (jj=1:jje)
+        do k=1,nz
+          do concurrent (ii=1:iie) DO_LOCALITY(local(i, j))
+            i = isb + ii - 1 ; j = jsb + jj - 1
+            h_tot(ii,jj) = h_tot(ii,jj) + h(i,j,k)
+          enddo
+        enddo
+      enddo
+      ! This function call can work with the last 4 arguments all in units of [Z ~> m] or [H ~> kg m-2].
+      call build_zstar_block(get_zlike_CS(remap_cs%regrid_cs), nii, njj, iie, jje, do_ij, depth_b, h_tot, &
+                             zI, zScale=Z_unit_scale)
+    endif
+
+    do concurrent (k=1:nzt, jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      if (do_ij(ii,jj)) then
+        h_target(i,j,k) = zI(ii,jj,k) - zI(ii,jj,k+1)
+      else
+        h_target(i,j,k) = 0.0
+      endif
+    enddo
+  enddo ; enddo
+
+  !$omp target exit data map(release: h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
+  !$omp target exit data map(release: T, S) if(is_rho .and. on_device)
+  ! The host copy of the grid is also used, by the remapping of the fields that are posted from the host.
+  !$omp target update from(h_target)
+  !$omp target exit data map(release: h) if(on_device)
+  !$omp target exit data map(release: h_target, bottom_depth)
+  deallocate(h_b, T_b, S_b, zI, depth_b, h_tot, do_ij)
+
+end subroutine diag_remap_update_block
+
 !> Remap diagnostic field to alternative vertical grid.
 subroutine diag_remap_do_remap(remap_cs, G, GV, US, h, OBC_u, OBC_v, staggered_in_x, staggered_in_y, &
-                               mask, field, remapped_field)
+                               mask, field, remapped_field, on_device)
   type(diag_remap_ctrl),   intent(in)  :: remap_cs !< Diagnostic coordinate control structure
   type(ocean_grid_type),   intent(in)  :: G  !< Ocean grid structure
   type(verticalGrid_type), intent(in)  :: GV !< ocean vertical grid structure
@@ -399,9 +568,12 @@ subroutine diag_remap_do_remap(remap_cs, G, GV, US, h, OBC_u, OBC_v, staggered_i
   real, dimension(:,:,:),  pointer     :: mask !< A mask for the field [nondim].
   real, dimension(:,:,:),  intent(in)  :: field(:,:,:) !< The diagnostic field to be remapped [A]
   real, dimension(:,:,:),  intent(out) :: remapped_field !< Field remapped to new coordinate [A]
+  logical,       optional, intent(in)  :: on_device !< If true, h and field are current on the device, and
+                                             !! the remapping is done there where diag_remap_fields_use_blocks
 
   ! Local variables
   integer :: isdf, jsdf !< The starting i- and j-indices in memory for field
+  logical :: use_blocks ! If true, remap in blocks of columns with the device copies of h and field
 
   call assert(remap_cs%initialized, 'diag_remap_do_remap: remap_cs not initialized.')
   call assert(size(field, 3) == size(h, 3), &
@@ -410,7 +582,16 @@ subroutine diag_remap_do_remap(remap_cs, G, GV, US, h, OBC_u, OBC_v, staggered_i
   isdf = G%isd ; if (staggered_in_x) Isdf = G%IsdB
   jsdf = G%jsd ; if (staggered_in_y) Jsdf = G%JsdB
 
-  if (associated(mask)) then
+  use_blocks = .false.
+  if (present(on_device)) use_blocks = on_device .and. diag_remap_fields_use_blocks(remap_cs)
+
+  if (use_blocks .and. associated(mask)) then
+    call do_remap_block(remap_cs, G, GV, US, isdf, jsdf, h, remap_cs%h, OBC_u, OBC_v, staggered_in_x, &
+                        staggered_in_y, field, remapped_field, mask(:,:,1))
+  elseif (use_blocks) then
+    call do_remap_block(remap_cs, G, GV, US, isdf, jsdf, h, remap_cs%h, OBC_u, OBC_v, staggered_in_x, &
+                        staggered_in_y, field, remapped_field)
+  elseif (associated(mask)) then
     call do_remap(remap_cs, G, GV, US, isdf, jsdf, h, OBC_u, OBC_v, staggered_in_x, staggered_in_y, &
                   field, remapped_field, mask(:,:,1))
   else
@@ -546,6 +727,186 @@ subroutine do_remap(remap_cs, G, GV, US, isdf, jsdf, h, OBC_u, OBC_v, staggered_
 
 end subroutine do_remap
 
+!> Remap a diagnostic field to an alternative vertical grid in blocks of columns, as in do_remap, with the
+!! remapping settings that remapping_block_supported accepts.
+subroutine do_remap_block(remap_cs, G, GV, US, isdf, jsdf, h, h_target, OBC_u, OBC_v, staggered_in_x, &
+                          staggered_in_y, field, remapped_field, mask)
+  type(diag_remap_ctrl),   intent(in)  :: remap_cs !< Diagnostic coordinate control structure
+  type(ocean_grid_type),   intent(in)  :: G  !< Ocean grid structure
+  type(verticalGrid_type), intent(in)  :: GV !< ocean vertical grid structure
+  type(unit_scale_type),   intent(in)  :: US !< A dimensional unit scaling type
+  integer,                 intent(in)  :: isdf !< The starting i-index in memory for field
+  integer,                 intent(in)  :: jsdf !< The starting j-index in memory for field
+  real, dimension(G%isd:,G%jsd:,:), &
+                           intent(in)  :: h  !< The current thicknesses [H ~> m or kg m-2] or [Z ~> m],
+                                             !! depending on the value of remap_CS%Z_based_coord
+  real, dimension(G%isd:,G%jsd:,:), &
+                           intent(in)  :: h_target !< The thicknesses of the diagnostic grid
+                                             !! [H ~> m or kg m-2] or [Z ~> m]
+  integer, dimension(G%IsdB:,G%jsd:), &
+                           intent(in) :: OBC_u !< An array that indicates the presence and direction
+                                             !! of any open boundary conditions at u-points,
+                                             !! with a value of 0 for no OBC, 1 for an Eastern OBC
+                                             !! or -1 for a Western OBC
+  integer, dimension(G%isd:,G%JsdB:), &
+                           intent(in) :: OBC_v !< An array that indicates the presence and direction
+                                             !! of any open boundary conditions at v-points,
+                                             !! with a value of 0 for no OBC, 1 for a Northern OBC
+                                             !! or -1 for a Southern OBC
+  logical,                 intent(in)  :: staggered_in_x !< True is the x-axis location is at u or q points
+  logical,                 intent(in)  :: staggered_in_y !< True is the y-axis location is at v or q points
+  real, dimension(isdf:,jsdf:,:), &
+                           intent(in)  :: field !< The diagnostic field to be remapped [A]
+  real, dimension(isdf:,jsdf:,:), &
+                           intent(out) :: remapped_field !< Field remapped to new coordinate [A]
+  real, dimension(isdf:,jsdf:), &
+                 optional, intent(in)  :: mask !< A mask for the field [nondim]
+
+  ! Local variables
+  real, allocatable :: h0_b(:,:,:)     ! Source thicknesses in the block [H ~> m or kg m-2] or [Z ~> m]
+  real, allocatable :: h1_b(:,:,:)     ! Target thicknesses in the block [H ~> m or kg m-2] or [Z ~> m]
+  real, allocatable :: u0_b(:,:,:)     ! The field on the source grid in the block [A]
+  real, allocatable :: u1_b(:,:,:)     ! The field on the target grid in the block [A]
+  real, allocatable :: h0_eff_b(:,:,:) ! Effective thicknesses of the source cells [H ~> m or kg m-2] or [Z ~> m]
+  real, allocatable :: slp_b(:,:,:)    ! Work array for the PLM slopes [A]
+  real, allocatable :: mslp_b(:,:,:)   ! Work array for the monotonized PLM slopes [A]
+  real, allocatable :: ppoly_E_b(:,:,:,:)     ! Edge values of the reconstructions [A]
+  real, allocatable :: ppoly_coefs_b(:,:,:,:) ! Coefficients of the reconstructions [A]
+  real, allocatable :: h_sub_b(:,:,:)  ! Sub-cell thicknesses [H ~> m or kg m-2] or [Z ~> m]
+  real, allocatable :: u_sub_b(:,:,:)  ! Sub-cell averages [A]
+  real, allocatable :: uh_sub_b(:,:,:) ! Sub-cell integrals [A H ~> a m or a kg m-2] or [A Z ~> a m]
+  integer, allocatable :: isrc_start_b(:,:,:), isrc_end_b(:,:,:), isrc_max_b(:,:,:) ! First, last and
+                                       ! thickest sub-cells of each source cell
+  integer, allocatable :: itgt_start_b(:,:,:), itgt_end_b(:,:,:) ! First and last sub-cells of each target cell
+  integer, allocatable :: isub_src_b(:,:,:) ! Source cell of each sub-cell
+  logical, allocatable :: do_ij(:,:)   ! True for the columns of the block that are remapped
+  logical :: bad         ! True if the grid intersection failed
+  integer :: nz_src, nz_dest        ! The number of layers on the native and remapped grids
+  integer :: is, ie, js, je         ! The range of points of the field that are remapped
+  integer :: nii, njj, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k                ! Grid index
+
+  nz_src = size(field,3)
+  nz_dest = remap_cs%nz
+  if (staggered_in_x .and. .not. staggered_in_y) then
+    is = G%IscB ; ie = G%IecB ; js = G%jsc ; je = G%jec   ! U-points
+  elseif (staggered_in_y .and. .not. staggered_in_x) then
+    is = G%isc ; ie = G%iec ; js = G%JscB ; je = G%JecB   ! V-points
+  elseif ((.not. staggered_in_x) .and. (.not. staggered_in_y)) then
+    is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec     ! H-points
+  else
+    call assert(.false., 'diag_remap_do_remap: Unsupported axis combination')
+  endif
+  nii = remap_cs%niblock ; if (nii == 0) nii = ie - is + 1
+  njj = remap_cs%njblock ; if (njj == 0) njj = je - js + 1
+
+  allocate(h0_b(nii,njj,nz_src), u0_b(nii,njj,nz_src), h0_eff_b(nii,njj,nz_src))
+  allocate(slp_b(nii,njj,nz_src), mslp_b(nii,njj,nz_src))
+  allocate(ppoly_E_b(nii,njj,nz_src,2), ppoly_coefs_b(nii,njj,nz_src,3))
+  allocate(h1_b(nii,njj,nz_dest), u1_b(nii,njj,nz_dest))
+  allocate(h_sub_b(nii,njj,nz_src+nz_dest+1), u_sub_b(nii,njj,nz_src+nz_dest+1), uh_sub_b(nii,njj,nz_src+nz_dest+1))
+  allocate(isrc_start_b(nii,njj,nz_src), isrc_end_b(nii,njj,nz_src), isrc_max_b(nii,njj,nz_src))
+  allocate(itgt_start_b(nii,njj,nz_dest), itgt_end_b(nii,njj,nz_dest), isub_src_b(nii,njj,nz_src+nz_dest+1))
+  allocate(do_ij(nii,njj))
+
+  !$omp target enter data map(alloc: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij, remapped_field)
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h, h_target, field, OBC_u, OBC_v)
+  !$ if (present(mask)) then
+    !$omp target enter data map(to: mask)
+  !$ endif
+
+  do concurrent (k=1:size(remapped_field,3), j=lbound(remapped_field,2):ubound(remapped_field,2), &
+                 i=lbound(remapped_field,1):ubound(remapped_field,1))
+    remapped_field(i,j,k) = 0.
+  enddo
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    if (present(mask)) then
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        do_ij(ii,jj) = (mask(i,j) > 0.)
+      enddo
+    else
+      do concurrent (jj=1:jje, ii=1:iie)
+        do_ij(ii,jj) = .true.
+      enddo
+    endif
+
+    if (staggered_in_x .and. .not. staggered_in_y) then
+      ! U-points
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(I, j))
+        I = isb + ii - 1 ; j = jsb + jj - 1
+        if (OBC_u(I,j) == 0) then    ! This is not an OBC face.
+          do k=1,nz_src ; h0_b(ii,jj,k) = 0.5*(h(i,j,k) + h(i+1,j,k)) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = 0.5*(h_target(i,j,k) + h_target(i+1,j,k)) ; enddo
+        elseif (OBC_u(I,j) < 0) then ! This is a western OBC face.
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i+1,j,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i+1,j,k) ; enddo
+        else    ! (OBC_u(I,j) > 0)   ! This is a eastern OBC face.
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j,k) ; enddo
+        endif
+        do k=1,nz_src ; u0_b(ii,jj,k) = field(I,j,k) ; enddo
+      enddo
+    elseif (staggered_in_y .and. .not. staggered_in_x) then
+      ! V-points
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, J))
+        i = isb + ii - 1 ; J = jsb + jj - 1
+        if (OBC_v(i,J) == 0) then    ! This is not an OBC face.
+          do k=1,nz_src ; h0_b(ii,jj,k) = 0.5*(h(i,j,k) + h(i,j+1,k)) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = 0.5*(h_target(i,j,k) + h_target(i,j+1,k)) ; enddo
+        elseif (OBC_v(i,J) < 0) then ! This is a southern OBC face
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j+1,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j+1,k) ; enddo
+        else    ! (OBC_v(i,J) > 0)   ! This is a northern OBC face
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j,k) ; enddo
+        endif
+        do k=1,nz_src ; u0_b(ii,jj,k) = field(i,J,k) ; enddo
+      enddo
+    else
+      ! H-points
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j,k) ; u0_b(ii,jj,k) = field(i,j,k) ; enddo
+        do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j,k) ; enddo
+      enddo
+    endif
+
+    call intersect_src_tgt_grids_block(nii, njj, iie, jje, do_ij, nz_src, h0_b, nz_dest, h1_b, h_sub_b, &
+                                       h0_eff_b, isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, &
+                                       itgt_end_b, isub_src_b, bad)
+    if (bad) call MOM_error(FATAL, "MOM_diag_remap, do_remap_block: intersect_src_tgt_grids_block: "//&
+                                   "THIS SHOULD NEVER HAPPEN!")
+    call remapping_core_h_block(remap_cs%remap_cs, nii, njj, iie, jje, do_ij, nz_src, h0_b, u0_b, &
+                                nz_dest, h1_b, u1_b, h_sub_b, h0_eff_b, isrc_start_b, isrc_end_b, &
+                                isrc_max_b, itgt_start_b, itgt_end_b, isub_src_b, ppoly_E_b, &
+                                ppoly_coefs_b, slp_b, mslp_b, u_sub_b, uh_sub_b)
+
+    do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do k=1,nz_dest ; remapped_field(i,j,k) = u1_b(ii,jj,k) ; enddo
+    enddo
+  enddo ; enddo
+
+  !$ if (present(mask)) then
+    !$omp target exit data map(release: mask)
+  !$ endif
+  !$omp target exit data map(release: h, h_target, field, OBC_u, OBC_v)
+  !$omp target exit data map(release: h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, &
+  !$omp                              h_sub_b, u_sub_b, uh_sub_b, isrc_start_b, isrc_end_b, isrc_max_b, &
+  !$omp                              itgt_start_b, itgt_end_b, isub_src_b, do_ij) map(from: remapped_field)
+  deallocate(h0_b, h1_b, u0_b, u1_b, h0_eff_b, slp_b, mslp_b, ppoly_E_b, ppoly_coefs_b, h_sub_b, u_sub_b, uh_sub_b)
+  deallocate(isrc_start_b, isrc_end_b, isrc_max_b, itgt_start_b, itgt_end_b, isub_src_b, do_ij)
+
+end subroutine do_remap_block
+
 !> Calculate masks for target grid
 subroutine diag_remap_calc_hmask(remap_cs, G, mask)
   type(diag_remap_ctrl),  intent(in)  :: remap_cs !< Diagnostic coordinate control structure
@@ -594,7 +955,8 @@ end subroutine diag_remap_calc_hmask
 
 !> Vertically re-grid an already vertically-integrated diagnostic field to alternative vertical grid.
 subroutine vertically_reintegrate_diag_field(remap_cs, G, h, h_target, OBC_u, OBC_v, &
-                                             staggered_in_x, staggered_in_y, mask, field, reintegrated_field)
+                                             staggered_in_x, staggered_in_y, mask, field, reintegrated_field, &
+                                             on_device)
   type(diag_remap_ctrl),  intent(in)  :: remap_cs !< Diagnostic coordinate control structure
   type(ocean_grid_type),  intent(in)  :: G        !< Ocean grid structure
   real, dimension(:,:,:), intent(in)  :: h        !< The thicknesses of the source grid [H ~> m or kg m-2] or [Z ~> m]
@@ -613,9 +975,12 @@ subroutine vertically_reintegrate_diag_field(remap_cs, G, h, h_target, OBC_u, OB
                                                   !! is a pointer it retains its declared indexing conventions.
   real, dimension(:,:,:), intent(in)  :: field    !<  The diagnostic field to be remapped [A]
   real, dimension(:,:,:), intent(out) :: reintegrated_field !< Field argument remapped to alternative coordinate [A]
+  logical,      optional, intent(in)  :: on_device !< If true, field is current on the device, and the
+                                                  !! reintegration is done there where diag_remap_fields_use_blocks
 
   ! Local variables
   integer :: isdf, jsdf !< The starting i- and j-indices in memory for field
+  logical :: use_blocks ! If true, reintegrate in blocks of columns with the device copy of field
 
   call assert(remap_cs%initialized, 'vertically_reintegrate_diag_field: remap_cs not initialized.')
   call assert(size(field, 3) == size(h, 3), &
@@ -624,7 +989,16 @@ subroutine vertically_reintegrate_diag_field(remap_cs, G, h, h_target, OBC_u, OB
   isdf = G%isd ; if (staggered_in_x) Isdf = G%IsdB
   jsdf = G%jsd ; if (staggered_in_y) Jsdf = G%JsdB
 
-  if (associated(mask)) then
+  use_blocks = .false.
+  if (present(on_device)) use_blocks = on_device .and. diag_remap_fields_use_blocks(remap_cs)
+
+  if (use_blocks .and. associated(mask)) then
+    call vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_target, OBC_u, OBC_v, &
+                                            staggered_in_x, staggered_in_y, field, reintegrated_field, mask(:,:,1))
+  elseif (use_blocks) then
+    call vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_target, OBC_u, OBC_v, &
+                                            staggered_in_x, staggered_in_y, field, reintegrated_field)
+  elseif (associated(mask)) then
     call vertically_reintegrate_field(remap_cs, G, isdf, jsdf, h, h_target, OBC_u, OBC_v, &
                                       staggered_in_x, staggered_in_y, field, reintegrated_field, mask(:,:,1))
   else
@@ -759,6 +1133,150 @@ subroutine vertically_reintegrate_field(remap_cs, G, isdf, jsdf, h, h_target, OB
   endif
 
 end subroutine vertically_reintegrate_field
+
+!> Vertically re-grid an already vertically-integrated diagnostic field to an alternative vertical grid
+!! in blocks of columns, as in vertically_reintegrate_field.
+subroutine vertically_reintegrate_field_block(remap_cs, G, isdf, jsdf, h, h_target, OBC_u, OBC_v, &
+                                              staggered_in_x, staggered_in_y, field, reintegrated_field, mask)
+  type(diag_remap_ctrl),  intent(in)  :: remap_cs !< Diagnostic coordinate control structure
+  type(ocean_grid_type),  intent(in)  :: G        !< Ocean grid structure
+  integer,                intent(in)  :: isdf     !< The starting i-index in memory for field
+  integer,                intent(in)  :: jsdf     !< The starting j-index in memory for field
+  real, dimension(G%isd:,G%jsd:,:), &
+                          intent(in)  :: h        !< The thicknesses of the source grid [H ~> m or kg m-2] or [Z ~> m]
+  real, dimension(G%isd:,G%jsd:,:), &
+                          intent(in)  :: h_target !< The thicknesses of the target grid [H ~> m or kg m-2] or [Z ~> m]
+  integer, dimension(G%IsdB:,G%jsd:),  &
+                           intent(in) :: OBC_u    !< An array that indicates the presence and direction
+                                                  !! of any open boundary conditions at u-points,
+                                                  !! with a value of 0 for no OBC, 1 for an Eastern OBC
+                                                  !! or -1 for a Western OBC
+  integer, dimension(G%isd:,G%JsdB:), &
+                           intent(in) :: OBC_v    !< An array that indicates the presence and direction
+                                                  !! of any open boundary conditions at v-points,
+                                                  !! with a value of 0 for no OBC, 1 for a Northern OBC
+                                                  !! or -1 for a Southern OBC
+  logical,                intent(in)  :: staggered_in_x !< True is the x-axis location is at u or q points
+  logical,                intent(in)  :: staggered_in_y !< True is the y-axis location is at v or q points
+  real, dimension(isdf:,jsdf:,:), &
+                          intent(in)  :: field   !< The diagnostic field to be remapped [A]
+  real, dimension(isdf:,jsdf:,:), &
+                          intent(out) :: reintegrated_field !< Field argument remapped to alternative coordinate [A]
+  real, dimension(isdf:,jsdf:), &
+                optional, intent(in)  :: mask !< A mask for the field [nondim]
+
+  ! Local variables
+  real, allocatable :: h0_b(:,:,:)  ! Source thicknesses in the block [H ~> m or kg m-2] or [Z ~> m]
+  real, allocatable :: h1_b(:,:,:)  ! Target thicknesses in the block [H ~> m or kg m-2] or [Z ~> m]
+  real, allocatable :: u0_b(:,:,:)  ! The field on the source grid in the block [A]
+  real, allocatable :: u1_b(:,:,:)  ! The field on the target grid in the block [A]
+  logical, allocatable :: do_ij(:,:) ! True for the columns of the block that are reintegrated
+  integer :: nz_src, nz_dest        ! The number of layers on the native and remapped grids
+  integer :: is, ie, js, je         ! The range of points of the field that are reintegrated
+  integer :: nii, njj, isb, ieb, jsb, jeb, iie, jje, ii, jj
+  integer :: i, j, k                ! Grid index
+
+  nz_src = size(field,3)
+  nz_dest = remap_cs%nz
+  if (staggered_in_x .and. .not. staggered_in_y) then
+    is = G%IscB ; ie = G%IecB ; js = G%jsc ; je = G%jec   ! U-points
+  elseif (staggered_in_y .and. .not. staggered_in_x) then
+    is = G%isc ; ie = G%iec ; js = G%JscB ; je = G%JecB   ! V-points
+  elseif ((.not. staggered_in_x) .and. (.not. staggered_in_y)) then
+    is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec     ! H-points
+  else
+    call assert(.false., 'vertically_reintegrate_diag_field: Q point remapping is not coded yet.')
+  endif
+  nii = remap_cs%niblock ; if (nii == 0) nii = ie - is + 1
+  njj = remap_cs%njblock ; if (njj == 0) njj = je - js + 1
+
+  allocate(h0_b(nii,njj,nz_src), u0_b(nii,njj,nz_src), h1_b(nii,njj,nz_dest), u1_b(nii,njj,nz_dest))
+  allocate(do_ij(nii,njj))
+
+  !$omp target enter data map(alloc: h0_b, h1_b, u0_b, u1_b, do_ij, reintegrated_field)
+  ! Arrays that are already on the device are used there, while the others are copied.
+  !$omp target enter data map(to: h, h_target, field, OBC_u, OBC_v)
+  !$ if (present(mask)) then
+    !$omp target enter data map(to: mask)
+  !$ endif
+
+  do concurrent (k=1:size(reintegrated_field,3), j=lbound(reintegrated_field,2):ubound(reintegrated_field,2), &
+                 i=lbound(reintegrated_field,1):ubound(reintegrated_field,1))
+    reintegrated_field(i,j,k) = 0.
+  enddo
+
+  do jsb=js,je,njj ; do isb=is,ie,nii
+    ieb = min(isb + nii - 1, ie) ; jeb = min(jsb + njj - 1, je)
+    iie = ieb - isb + 1 ; jje = jeb - jsb + 1
+
+    if (present(mask)) then
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        do_ij(ii,jj) = (mask(i,j) > 0.0)
+      enddo
+    else
+      do concurrent (jj=1:jje, ii=1:iie)
+        do_ij(ii,jj) = .true.
+      enddo
+    endif
+
+    if (staggered_in_x .and. .not. staggered_in_y) then
+      ! U-points
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(I, j))
+        I = isb + ii - 1 ; j = jsb + jj - 1
+        if (OBC_u(I,j) == 0) then    ! This is not an OBC face.
+          do k=1,nz_src ; h0_b(ii,jj,k) = 0.5*(h(i,j,k) + h(i+1,j,k)) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = 0.5*(h_target(i,j,k) + h_target(i+1,j,k)) ; enddo
+        elseif (OBC_u(I,j) < 0) then ! This is a western OBC face
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i+1,j,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i+1,j,k) ; enddo
+        else    ! (OBC_u(I,j) > 0)   ! This is an eastern OBC face
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j,k) ; enddo
+        endif
+        do k=1,nz_src ; u0_b(ii,jj,k) = field(I,j,k) ; enddo
+      enddo
+    elseif (staggered_in_y .and. .not. staggered_in_x) then
+      ! V-points
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, J))
+        i = isb + ii - 1 ; J = jsb + jj - 1
+        if (OBC_v(i,J) == 0) then    ! This is not an OBC face.
+          do k=1,nz_src ; h0_b(ii,jj,k) = 0.5*(h(i,j,k) + h(i,j+1,k)) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = 0.5*(h_target(i,j,k) + h_target(i,j+1,k)) ; enddo
+        elseif (OBC_v(i,J) < 0) then ! This is a southern OBC face
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j+1,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j+1,k) ; enddo
+        else    ! (OBC_v(i,J) > 0)   ! This is a northern OBC face
+          do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j,k) ; enddo
+          do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j,k) ; enddo
+        endif
+        do k=1,nz_src ; u0_b(ii,jj,k) = field(i,J,k) ; enddo
+      enddo
+    else
+      ! H-points
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+        i = isb + ii - 1 ; j = jsb + jj - 1
+        do k=1,nz_src ; h0_b(ii,jj,k) = h(i,j,k) ; u0_b(ii,jj,k) = field(i,j,k) ; enddo
+        do k=1,nz_dest ; h1_b(ii,jj,k) = h_target(i,j,k) ; enddo
+      enddo
+    endif
+
+    call reintegrate_column_block(nii, njj, iie, jje, do_ij, nz_src, h0_b, u0_b, nz_dest, h1_b, u1_b)
+
+    do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj)) DO_LOCALITY(local(i, j))
+      i = isb + ii - 1 ; j = jsb + jj - 1
+      do k=1,nz_dest ; reintegrated_field(i,j,k) = u1_b(ii,jj,k) ; enddo
+    enddo
+  enddo ; enddo
+
+  !$ if (present(mask)) then
+    !$omp target exit data map(release: mask)
+  !$ endif
+  !$omp target exit data map(release: h, h_target, field, OBC_u, OBC_v)
+  !$omp target exit data map(release: h0_b, h1_b, u0_b, u1_b, do_ij) map(from: reintegrated_field)
+  deallocate(h0_b, h1_b, u0_b, u1_b, do_ij)
+
+end subroutine vertically_reintegrate_field_block
 
 !> Vertically interpolate diagnostic field to alternative vertical grid.
 subroutine vertically_interpolate_diag_field(remap_cs, G, h, OBC_u, OBC_v, staggered_in_x, staggered_in_y, &

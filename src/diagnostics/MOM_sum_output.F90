@@ -2,6 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
+#include "do_concurrent_compat.h"
+
 !> Reports integrated quantities for monitoring the model state
 module MOM_sum_output
 
@@ -412,6 +414,9 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
   real :: CFL_trans    ! A transport-based definition of the CFL number [nondim].
   real :: CFL_lin      ! A simpler definition of the CFL number [nondim].
   real :: max_CFL(2)   ! The maxima of the CFL numbers [nondim].
+  real :: dt_in_T      ! The model time step used to calculate the CFL numbers [T ~> s].
+  real :: max_CFL_trans ! The maximum of the transport-based CFL number on this PE [nondim].
+  real :: max_CFL_lin   ! The maximum of the simpler definition of the CFL number on this PE [nondim].
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: &
     tmp1               ! A temporary array used in reproducing sums [various]
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)+1) :: &
@@ -565,14 +570,19 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
   if (.not.CS%initialized) call MOM_error(FATAL, &
          "write_energy: Module must be initialized before it is used.")
 
-  do j=js,je ; do i=is,ie
-    areaTm(i,j) = G%mask2dT(i,j)*G%areaT(i,j)
-  enddo ; enddo
+  ! In non-Boussinesq mode with do_APE_calc, find_eta below reads the host copy of h, which must be
+  ! copied from the device.
+  !$omp target update from(h)
 
-  tmp1(:,:,:) = 0.0
-  do k=1,nz ; do j=js,je ; do i=is,ie
+  !$omp target enter data map(alloc: areaTm, tmp1, PE_pt, Salt_int, Temp_int, eta, Z_0APE)
+
+  do concurrent (j=js:je, i=is:ie)
+    areaTm(i,j) = G%mask2dT(i,j)*G%areaT(i,j)
+  enddo
+
+  do concurrent (k=1:nz, j=js:je, i=is:ie)
     tmp1(i,j,k) = h(i,j,k) * (GV%H_to_RZ*areaTm(i,j))
-  enddo ; enddo ; enddo
+  enddo
   mass_tot = reproducing_sum(tmp1, isr, ier, jsr, jer, sums=mass_lay, EFP_sum=mass_EFP, unscale=US%RZL2_to_kg)
 
   if (GV%Boussinesq) then
@@ -580,13 +590,15 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
   else
     if (CS%do_APE_calc) then
       call find_eta(h, tv, G, GV, US, eta, dZref=G%Z_ref)
-      do k=1,nz ; do j=js,je ; do i=is,ie
+      do concurrent (k=1:nz, j=js:je, i=is:ie)
         tmp1(i,j,k) = (eta(i,j,K)-eta(i,j,K+1)) * areaTm(i,j)
-      enddo ; enddo ; enddo
+      enddo
       vol_tot = reproducing_sum(tmp1, isr, ier, jsr, jer, sums=vol_lay, unscale=US%Z_to_m*US%L_to_m**2)
     endif
   endif ! Boussinesq
 
+  ! Tracer stock diagnostics (optional; depends on registered tracer packages).
+  ! TODO: Verify Tracer data transfers
   nTr_stocks = 0
   Tr_minmax_avail(:) = .false.
   if (CS%write_min_max .and. CS%write_min_max_loc) then
@@ -611,6 +623,7 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
     num_nc_fields = num_nc_fields + nTr_stocks
   endif
 
+  !$omp target enter data map(to: tv%S, tv%T) if(CS%use_temperature)
   if (CS%use_temperature .and. CS%write_stocks) then
     call array_global_min_max(tv%T, G, nz, T_min, T_max, &
                               T_min_x, T_min_y, T_min_z, T_max_x, T_max_y, T_max_z, unscale=US%C_to_degC)
@@ -714,9 +727,12 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
     !   Calculate the Available Potential Energy integrated over each interface.  With a nonlinear
     ! equation of state or with a bulk mixed layer this calculation is only approximate.
     ! With an ALE model this does not make sense and should be revisited.
-    PE_pt(:,:,:) = 0.0
+    !$omp target update to(Z_0APE)
+    do concurrent (k=1:nz+1, j=1:size(PE_pt,2), i=1:size(PE_pt,1))
+      PE_pt(i,j,k) = 0.0
+    enddo
     if (GV%Boussinesq) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(hbelow, hint, hbot, k))
         hbelow = 0.0
         do K=nz,1,-1
           hbelow = hbelow + h(i,j,k) * GV%H_to_Z
@@ -726,18 +742,18 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
           PE_pt(i,j,K) = (0.5 * areaTm(i,j)) * (GV%Rho0*GV%g_prime(K)) * &
                   (hint * hint - hbot * hbot)
         enddo
-      enddo ; enddo
+      enddo
     elseif (GV%semi_Boussinesq) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(hint, hbot, k))
         do K=nz,1,-1
           hint = Z_0APE(K) + eta(i,j,K)  ! eta and H_0 have opposite signs.
           hbot = max(Z_0APE(K) - (G%bathyT(i,j) + G%Z_ref), 0.0)
           PE_pt(i,j,K) = (0.5 * areaTm(i,j) * (GV%Rho0*GV%g_prime(K))) * &
                          (hint * hint - hbot * hbot)
         enddo
-      enddo ; enddo
+      enddo
     else
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(hint, hbot, k))
         do K=nz,2,-1
           hint = Z_0APE(K) + eta(i,j,K)  ! eta and H_0 have opposite signs.
           hbot = max(Z_0APE(K) - (G%bathyT(i,j) + G%Z_ref), 0.0)
@@ -749,7 +765,7 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
         hbot = max(Z_0APE(1) - (G%bathyT(i,j) + G%Z_ref), 0.0)
         PE_pt(i,j,1) = (0.5 * areaTm(i,j) * (GV%Rlay(1)*GV%g_prime(1))) * &
                        (hint * hint - hbot * hbot)
-      enddo ; enddo
+      enddo
     endif
 
     PE_tot = reproducing_sum(PE_pt, isr, ier, jsr, jer, sums=PE, unscale=RZL4_T2_to_J)
@@ -759,21 +775,22 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
   endif
 
   ! Calculate the Kinetic Energy integrated over each layer.
-  tmp1(:,:,:) = 0.0
-  do k=1,nz ; do j=js,je ; do i=is,ie
+  do concurrent (k=1:nz, j=js:je, i=is:ie)
     tmp1(i,j,k) = (0.25 * GV%H_to_RZ*(areaTm(i,j) * h(i,j,k))) * &
             (((u(I-1,j,k)**2) + (u(I,j,k)**2)) + ((v(i,J-1,k)**2) + (v(i,J,k)**2)))
-  enddo ; enddo ; enddo
+  enddo
 
   KE_tot = reproducing_sum(tmp1, isr, ier, jsr, jer, sums=KE, unscale=RZL4_T2_to_J)
 
   ! Use reproducing sums to do global integrals relate to the heat, salinity and water budgets.
   if (CS%use_temperature) then
-    Temp_int(:,:) = 0.0 ; Salt_int(:,:) = 0.0
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      Salt_int(i,j) = Salt_int(i,j) + tv%S(i,j,k) * (h(i,j,k)*(GV%H_to_RZ * areaTm(i,j)))
-      Temp_int(i,j) = Temp_int(i,j) + (tv%C_p * tv%T(i,j,k)) * (h(i,j,k)*(GV%H_to_RZ * areaTm(i,j)))
-    enddo ; enddo ; enddo
+    do concurrent (j=js:je, i=is:ie) DO_LOCALITY(local(k))
+      Salt_int(i,j) = 0.0 ; Temp_int(i,j) = 0.0
+      do k=1,nz
+        Salt_int(i,j) = Salt_int(i,j) + tv%S(i,j,k) * (h(i,j,k)*(GV%H_to_RZ * areaTm(i,j)))
+        Temp_int(i,j) = Temp_int(i,j) + (tv%C_p * tv%T(i,j,k)) * (h(i,j,k)*(GV%H_to_RZ * areaTm(i,j)))
+      enddo
+    enddo
     salt_EFP = reproducing_sum_EFP(Salt_int, isr, ier, jsr, jer, only_on_PE=.true., &
                                    unscale=US%RZL2_to_kg*US%S_to_ppt)
     heat_EFP = reproducing_sum_EFP(Temp_int, isr, ier, jsr, jer, only_on_PE=.true., &
@@ -786,33 +803,41 @@ subroutine write_energy(u, v, h, tv, day, n, G, GV, US, CS, tracer_CSp, dt_forci
     ! Return the globally summed values to the original variables.
     salt_EFP = EFP_list(1) ; heat_EFP = EFP_list(2) ; CS%fresh_water_in_EFP = EFP_list(3)
     CS%net_salt_in_EFP = EFP_list(4) ; CS%net_heat_in_EFP = EFP_list(5)
-
+    !$omp target exit data map(release: tv%S, tv%T)
   else
     call EFP_sum_across_PEs(CS%fresh_water_in_EFP)
   endif
 
+  !$omp target exit data map(delete: areaTm, tmp1, PE_pt, Salt_int, Temp_int, eta, Z_0APE)
+
   ! Calculate the maximum CFL numbers.
-  max_CFL(1:2) = 0.0
-  do k=1,nz ; do j=js,je ; do I=Isq,Ieq
+  dt_in_T = CS%dt_in_T
+  max_CFL_trans = 0.0 ; max_CFL_lin = 0.0
+  do concurrent (k=1:nz, j=js:je, I=Isq:Ieq) &
+      DO_LOCALITY(local(CFL_Iarea, CFL_trans, CFL_lin)) &
+      DO_LOCALITY(reduce(max: max_CFL_trans, max_CFL_lin))
     CFL_Iarea = G%IareaT(i,j)
     if (u(I,j,k) < 0.0) &
       CFL_Iarea = G%IareaT(i+1,j)
 
-    CFL_trans = abs(u(I,j,k) * CS%dt_in_T) * (G%dy_Cu(I,j) * CFL_Iarea)
-    CFL_lin = abs(u(I,j,k) * CS%dt_in_T) * G%IdxCu(I,j)
-    max_CFL(1) = max(max_CFL(1), CFL_trans)
-    max_CFL(2) = max(max_CFL(2), CFL_lin)
-  enddo ; enddo ; enddo
-  do k=1,nz ; do J=Jsq,Jeq ; do i=is,ie
+    CFL_trans = abs(u(I,j,k) * dt_in_T) * (G%dy_Cu(I,j) * CFL_Iarea)
+    CFL_lin = abs(u(I,j,k) * dt_in_T) * G%IdxCu(I,j)
+    max_CFL_trans = max(max_CFL_trans, CFL_trans)
+    max_CFL_lin = max(max_CFL_lin, CFL_lin)
+  enddo
+  do concurrent (k=1:nz, J=Jsq:Jeq, i=is:ie) &
+      DO_LOCALITY(local(CFL_Iarea, CFL_trans, CFL_lin)) &
+      DO_LOCALITY(reduce(max: max_CFL_trans, max_CFL_lin))
     CFL_Iarea = G%IareaT(i,j)
     if (v(i,J,k) < 0.0) &
       CFL_Iarea = G%IareaT(i,j+1)
 
-    CFL_trans = abs(v(i,J,k) * CS%dt_in_T) * (G%dx_Cv(i,J) * CFL_Iarea)
-    CFL_lin = abs(v(i,J,k) * CS%dt_in_T) * G%IdyCv(i,J)
-    max_CFL(1) = max(max_CFL(1), CFL_trans)
-    max_CFL(2) = max(max_CFL(2), CFL_lin)
-  enddo ; enddo ; enddo
+    CFL_trans = abs(v(i,J,k) * dt_in_T) * (G%dx_Cv(i,J) * CFL_Iarea)
+    CFL_lin = abs(v(i,J,k) * dt_in_T) * G%IdyCv(i,J)
+    max_CFL_trans = max(max_CFL_trans, CFL_trans)
+    max_CFL_lin = max(max_CFL_lin, CFL_lin)
+  enddo
+  max_CFL(1) = max_CFL_trans ; max_CFL(2) = max_CFL_lin
 
   call sum_across_PEs(CS%ntrunc)
 
@@ -1066,24 +1091,46 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     heat_in_EFP      ! The total heat added by boundary fluxes, integrated
                      ! over a time step and summed over space [J].
 
-  integer :: i, j, is, ie, js, je, isr, ier, jsr, jer
+  integer :: i, j, is, ie, js, je, isd, ied, jsd, jed, isr, ier, jsr, jer
 
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  isd = G%isd ; ied = G%ied ; jsd = G%jsd ; jed = G%jed
 
-  FW_in(:,:) = 0.0
+  !$omp target enter data map(alloc: FW_in, salt_in, heat_in)
+  !$omp target enter data map(to: fluxes)
+  !$omp target enter data map(to: fluxes%evap, fluxes%lprec, fluxes%fprec, fluxes%vprec, &
+  !$omp                           fluxes%lrunoff, fluxes%frunoff, fluxes%lrunoff_glc, fluxes%frunoff_glc) &
+  !$omp   if(associated(fluxes%evap) .and. associated(fluxes%lprec) .and. associated(fluxes%fprec))
+  !$omp target enter data map(to: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target enter data map(to: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
+  !$omp target enter data map(to: fluxes%seaice_melt_heat) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
+  !$omp target enter data map(to: fluxes%heat_added) if(CS%use_temperature .and. associated(fluxes%heat_added))
+  !$omp target enter data map(to: tv) if(CS%use_temperature)
+  !$omp target enter data map(to: tv%TempxPmE) &
+  !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
+  !$omp target enter data map(to: tv%internal_heat) if(CS%use_temperature .and. associated(tv%internal_heat))
+  !$omp target enter data map(to: tv%frazil) if(CS%use_temperature .and. associated(tv%frazil))
+
+  do concurrent (j=jsd:jed, i=isd:ied)
+    FW_in(i,j) = 0.0
+  enddo
   if (associated(fluxes%evap)) then
     if (associated(fluxes%lprec) .and. associated(fluxes%fprec)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         FW_in(i,j) = dt*G%areaT(i,j)*(fluxes%evap(i,j) + &
             (((fluxes%lprec(i,j) + fluxes%vprec(i,j)) + (fluxes%lrunoff(i,j) + fluxes%lrunoff_glc(i,j))) + &
               (fluxes%fprec(i,j) + (fluxes%frunoff(i,j) + fluxes%frunoff_glc(i,j)))))
-      enddo ; enddo
+      enddo
       ! fluxes%srunoff is only associated when submarine-melt coupling is actually configured,
       ! unlike the other water-group fields above, so it needs its own guard here.
       if (associated(fluxes%srunoff)) then
-        do j=js,je ; do i=is,ie
+        !$omp target enter data map(to: fluxes%srunoff)
+        do concurrent (j=js:je, i=is:ie)
           FW_in(i,j) = FW_in(i,j) + dt*G%areaT(i,j)*fluxes%srunoff(i,j)
-        enddo ; enddo
+        enddo
+        !$omp target exit data map(release: fluxes%srunoff)
       endif
     else
       call MOM_error(WARNING, &
@@ -1091,22 +1138,24 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     endif
   endif
 
-  if (associated(fluxes%seaice_melt)) then ; do j=js,je ; do i=is,ie
+  if (associated(fluxes%seaice_melt)) then ; do concurrent (j=js:je, i=is:ie)
     FW_in(i,j) = FW_in(i,j) + dt * G%areaT(i,j) * fluxes%seaice_melt(i,j)
-  enddo ; enddo ; endif
+  enddo ; endif
 
-  salt_in(:,:) = 0.0 ; heat_in(:,:) = 0.0
+  do concurrent (j=jsd:jed, i=isd:ied)
+    salt_in(i,j) = 0.0 ; heat_in(i,j) = 0.0
+  enddo
   if (CS%use_temperature) then
 
-    if (associated(fluxes%sw)) then ; do j=js,je ; do i=is,ie
+    if (associated(fluxes%sw)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * (fluxes%sw(i,j) + &
              (fluxes%lw(i,j) + (fluxes%latent(i,j) + fluxes%sens(i,j))))
-    enddo ; enddo ; endif
+    enddo ; endif
 
-    if (associated(fluxes%seaice_melt_heat)) then ; do j=js,je ; do i=is,ie
+    if (associated(fluxes%seaice_melt_heat)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                                     fluxes%seaice_melt_heat(i,j)
-    enddo ; enddo ; endif
+    enddo ; endif
 
     ! smg: new code
     ! include heat content from water transport across ocean surface
@@ -1120,6 +1169,8 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
 
     ! smg: old code
     if (associated(fluxes%heat_content_evap)) then
+      ! Only the coupled drivers set heat_content_evap, so this loop is still on the host.
+      !$omp target update from(heat_in)
       do j=js,je ; do i=is,ie
         heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                        (fluxes%heat_content_evap(i,j) + fluxes%heat_content_lprec(i,j) + &
@@ -1135,54 +1186,61 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
           heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * fluxes%heat_content_eff_srunoff(i,j)
         enddo ; enddo
       endif
+      !$omp target update to(heat_in)
     elseif (associated(tv%TempxPmE)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * G%areaT(i,j)) * tv%TempxPmE(i,j)
-      enddo ; enddo
+      enddo
       ! tv%TempxPmE only includes the sensible heat content of submarine melt at the ambient
       ! temperatures (i.e. heat_content_srunoff). Add the rest of the heat it applies (e.g. the
       ! latent heat of melting).
       if (associated(fluxes%heat_content_eff_srunoff)) then
-        do j=js,je ; do i=is,ie
+        !$omp target enter data map(to: fluxes%heat_content_eff_srunoff, fluxes%heat_content_srunoff)
+        do concurrent (j=js:je, i=is:ie)
           heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                          (fluxes%heat_content_eff_srunoff(i,j) - fluxes%heat_content_srunoff(i,j))
-        enddo ; enddo
+        enddo
+        !$omp target exit data map(release: fluxes%heat_content_eff_srunoff, fluxes%heat_content_srunoff)
       endif
     elseif (associated(fluxes%evap)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * sfc_state%SST(i,j)) * FW_in(i,j)
-      enddo ; enddo
+      enddo
       ! FW_in includes submarine melt and its heat content is counted at the SST above. Replace
       ! this with the heat it actually applies.
       if (associated(fluxes%heat_content_eff_srunoff)) then
-        do j=js,je ; do i=is,ie
+        !$omp target enter data map(to: fluxes%heat_content_eff_srunoff, fluxes%srunoff)
+        do concurrent (j=js:je, i=is:ie)
           heat_in(i,j) = heat_in(i,j) + dt * G%areaT(i,j) * &
                          (fluxes%heat_content_eff_srunoff(i,j) - (tv%C_p * sfc_state%SST(i,j)) * fluxes%srunoff(i,j))
-        enddo ; enddo
+        enddo
+        !$omp target exit data map(release: fluxes%heat_content_eff_srunoff, fluxes%srunoff)
       endif
     endif
 
     ! The following heat sources may or may not be used.
     if (associated(tv%internal_heat)) then
-      do j=js,je ; do i=is,ie
+      do concurrent (j=js:je, i=is:ie)
         heat_in(i,j) = heat_in(i,j) + (tv%C_p * G%areaT(i,j)) * tv%internal_heat(i,j)
-      enddo ; enddo
+      enddo
     endif
-    if (associated(tv%frazil)) then ; do j=js,je ; do i=is,ie
+    if (associated(tv%frazil)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + G%areaT(i,j) * tv%frazil(i,j)
-    enddo ; enddo ; endif
-    if (associated(fluxes%heat_added)) then ; do j=js,je ; do i=is,ie
+    enddo ; endif
+    if (associated(fluxes%heat_added)) then ; do concurrent (j=js:je, i=is:ie)
       heat_in(i,j) = heat_in(i,j) + dt*G%areaT(i,j) * fluxes%heat_added(i,j)
-    enddo ; enddo ; endif
+    enddo ; endif
 !    if (associated(sfc_state%sw_lost)) then ; do j=js,je ; do i=is,ie
 !      sfc_state%sw_lost must be in units of [Q R Z ~> J m-2]
 !      heat_in(i,j) = heat_in(i,j) - G%areaT(i,j) * sfc_state%sw_lost(i,j)
 !    enddo ; enddo ; endif
 
+    ! Only the coupled drivers set salt_flux, so this loop is still on the host.
     if (associated(fluxes%salt_flux)) then ; do j=js,je ; do i=is,ie
       ! integrate salt_flux in [R Z T-1 ~> kgSalt m-2 s-1] to give [ppt kg]
       salt_in(i,j) = dt * G%areaT(i,j)*(1000.0*fluxes%salt_flux(i,j))
     enddo ; enddo ; endif
+    !$omp target update to(salt_in) if(associated(fluxes%salt_flux))
   endif
 
   if ((CS%use_temperature) .or. associated(fluxes%lprec) .or. &
@@ -1201,6 +1259,23 @@ subroutine accumulate_net_input(fluxes, sfc_state, tv, dt, G, US, CS)
     CS%net_salt_in_EFP    = CS%net_salt_in_EFP    + salt_in_EFP
     CS%net_heat_in_EFP    = CS%net_heat_in_EFP    + heat_in_EFP
   endif
+
+  !$omp target exit data map(release: tv%frazil) if(CS%use_temperature .and. associated(tv%frazil))
+  !$omp target exit data map(release: tv%internal_heat) if(CS%use_temperature .and. associated(tv%internal_heat))
+  !$omp target exit data map(release: tv%TempxPmE) &
+  !$omp   if(CS%use_temperature .and. .not.associated(fluxes%heat_content_evap) .and. associated(tv%TempxPmE))
+  !$omp target exit data map(release: tv) if(CS%use_temperature)
+  !$omp target exit data map(release: fluxes%heat_added) if(CS%use_temperature .and. associated(fluxes%heat_added))
+  !$omp target exit data map(release: fluxes%seaice_melt_heat) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%seaice_melt_heat))
+  !$omp target exit data map(release: fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens) &
+  !$omp   if(CS%use_temperature .and. associated(fluxes%sw))
+  !$omp target exit data map(release: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target exit data map(release: fluxes%evap, fluxes%lprec, fluxes%fprec, fluxes%vprec, &
+  !$omp                              fluxes%lrunoff, fluxes%frunoff, fluxes%lrunoff_glc, fluxes%frunoff_glc) &
+  !$omp   if(associated(fluxes%evap) .and. associated(fluxes%lprec) .and. associated(fluxes%fprec))
+  !$omp target exit data map(release: fluxes)
+  !$omp target exit data map(delete: FW_in, salt_in, heat_in)
 
 end subroutine accumulate_net_input
 

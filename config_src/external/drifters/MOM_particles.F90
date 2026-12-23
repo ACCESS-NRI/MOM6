@@ -27,6 +27,8 @@ subroutine particles_init(parts, Grid, Time, dt, u, v, h)
   real, dimension(:,:,:),intent(in)      :: u !< Zonal velocity field [L T-1 ~> m s-1]
   real, dimension(:,:,:),intent(in)      :: v !< Meridional velocity field [L T-1 ~> m s-1]
   real, dimension(:,:,:),intent(in)      :: h !< Thickness of each layer [H ~> m or kg m-2]
+
+  allocate(parts)
 end subroutine particles_init
 
 !> The main driver the steps updates particles

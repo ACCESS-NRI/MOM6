@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Solvers of linear systems.
 module regrid_solvers
@@ -10,6 +11,7 @@ use MOM_error_handler, only : MOM_error, FATAL
 implicit none ; private
 
 public :: solve_linear_system, linear_solver, solve_tridiagonal_system, solve_diag_dominant_tridiag
+public :: solve_diag_dominant_tridiag_block
 
 contains
 
@@ -280,6 +282,58 @@ subroutine solve_diag_dominant_tridiag( Al, Ac, Au, R, X, N )
   enddo
 
 end subroutine solve_diag_dominant_tridiag
+
+!> Solve the tridiagonal systems AX = R of a block of columns, with the system index last, as
+!! solve_diag_dominant_tridiag does for each column.
+subroutine solve_diag_dominant_tridiag_block(nib, njb, iie, jje, Al, Ac, Au, R, X, N)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  integer, intent(in)    :: N    !< The size of the systems
+  real,    intent(in)    :: Ac(nib,njb,N) !< Matrix center diagonal offset from Al + Au in arbitrary units [A]
+  real,    intent(in)    :: Al(nib,njb,N) !< Matrix lower diagonal [A]
+  real,    intent(in)    :: Au(nib,njb,N) !< Matrix upper diagonal [A]
+  real,    intent(in)    :: R(nib,njb,N)  !< system right-hand side in arbitrary units [A B]
+  real,    intent(inout) :: X(nib,njb,N)  !< solution vector in arbitrary units [B]
+  ! Local variables
+  real :: c1(nib,njb,N) ! Au / pivot for the backward sweep [nondim]
+  real :: d1(nib,njb)   ! The next value of 1.0 - c1 [nondim]
+  real :: I_pivot       ! The inverse of the most recent pivot [A-1]
+  real :: denom_t1      ! The first term in the denominator of the inverse of the pivot [A]
+  integer :: ii, jj, k  ! Loop indices
+
+  !$omp target enter data map(alloc: c1, d1)
+
+  do concurrent (jj=1:jje)
+    ! Factorization and forward sweep, in a form that will never give a division by a
+    ! zero pivot for positive definite Ac, Al, and Au.
+    do concurrent (ii=1:iie) DO_LOCALITY(local(I_pivot))
+      I_pivot = 1.0 / (Ac(ii,jj,1) + Au(ii,jj,1))
+      d1(ii,jj) = Ac(ii,jj,1) * I_pivot
+      c1(ii,jj,1) = Au(ii,jj,1) * I_pivot
+      X(ii,jj,1) = R(ii,jj,1) * I_pivot
+    enddo
+    do k=2,N-1 ; do concurrent (ii=1:iie) DO_LOCALITY(local(I_pivot, denom_t1))
+      denom_t1 = Ac(ii,jj,k) + d1(ii,jj) * Al(ii,jj,k)
+      I_pivot = 1.0 / (denom_t1 + Au(ii,jj,k))
+      d1(ii,jj) = denom_t1 * I_pivot
+      c1(ii,jj,k) = Au(ii,jj,k) * I_pivot
+      X(ii,jj,k) = (R(ii,jj,k) - Al(ii,jj,k) * X(ii,jj,k-1)) * I_pivot
+    enddo ; enddo
+    do concurrent (ii=1:iie) DO_LOCALITY(local(I_pivot))
+      I_pivot = 1.0 / (Ac(ii,jj,N) + d1(ii,jj) * Al(ii,jj,N))
+      X(ii,jj,N) = (R(ii,jj,N) - Al(ii,jj,N) * X(ii,jj,N-1)) * I_pivot
+    enddo
+    ! Backward sweep
+    do k=N-1,1,-1 ; do concurrent (ii=1:iie)
+      X(ii,jj,k) = X(ii,jj,k) - c1(ii,jj,k) * X(ii,jj,k+1)
+    enddo ; enddo
+  enddo
+
+  !$omp target exit data map(release: c1, d1)
+
+end subroutine solve_diag_dominant_tridiag_block
 
 
 !> \namespace regrid_solvers

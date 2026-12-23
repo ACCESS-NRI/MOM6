@@ -70,7 +70,7 @@ use MOM_sponge,              only : apply_sponge, sponge_CS
 use MOM_ALE_sponge,          only : apply_ALE_sponge, ALE_sponge_CS
 use MOM_time_manager,        only : time_type, real_to_time, operator(-), operator(<=)
 use MOM_tracer_flow_control, only : call_tracer_column_fns, tracer_flow_control_CS, extract_tracer_flow_member
-use MOM_tracer_diabatic,     only : tracer_vertdiff, tracer_vertdiff_Eulerian
+use MOM_tracer_diabatic,     only : tracer_vertdiff, tracer_vertdiff_Eulerian, tracer_diabatic_CS
 use MOM_unit_scaling,        only : unit_scale_type
 use MOM_variables,           only : thermo_var_ptrs, vertvisc_type, accel_diag_ptrs
 use MOM_variables,           only : cont_diag_ptrs, MOM_thermovar_chksum, p3d
@@ -81,6 +81,7 @@ use MOM_stochastics,         only : stochastic_CS
 implicit none ; private
 
 #include <MOM_memory.h>
+#include "do_concurrent_compat.h"
 
 public diabatic
 public diabatic_driver_init
@@ -187,6 +188,10 @@ type, public :: diabatic_CS ; private
                                      !! reproduce OM4 era models
   real    :: ref_h_mld = 0.0         !< The depth of the "surface"  density used in a difference mixed based
                                      !! MLD calculation [Z ~> m].
+  integer :: MLD_niblock             !< The i block size used to diagnose mixed layer depths from
+                                     !! density differences [nondim].
+  integer :: MLD_njblock             !< The j block size used to diagnose mixed layer depths from
+                                     !! density differences [nondim].
   logical :: Use_KdWork_diag = .false.  !< Logical flag to indicate if any Kd_work diagnostics are on.
   logical :: Use_N2_diag = .false.   !< Logical flag to indicate if any N2 diagnostics are on.
   logical :: MLD_param_003 = .false. !< Logical flag if MLD in brine plume should use the 0.03 mixed layer depth
@@ -323,6 +328,7 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
   integer :: i, j, k, is, ie, js, je, nz
   logical :: showCallTree ! If true, show the call tree
   character(len=240) :: mesg  ! A message for errors
+  logical :: MLD_on_device ! If true, mixed layer depths are diagnosed from density differences, on the device.
 
   real, allocatable, dimension(:,:,:)    :: h_in  ! thickness before thermodynamics [H ~> m or kg m-2]
   real, allocatable, dimension(:,:,:)    :: t_in  ! temperature before thermodynamics [C ~> degC]
@@ -371,7 +377,10 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
   if (CS%id_T_predia > 0) call post_data(CS%id_T_predia, tv%T, CS%diag)
   if (CS%id_S_predia > 0) call post_data(CS%id_S_predia, tv%S, CS%diag)
   if (CS%id_e_predia > 0) then
+    !$omp target update to(h)
+    !$omp target enter data map(alloc: eta)
     call find_eta(h, tv, G, GV, US, eta, dZref=G%Z_ref)
+    !$omp target exit data map(from: eta)
     call post_data(CS%id_e_predia, eta, CS%diag)
   endif
 
@@ -407,11 +416,17 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
       enddo ; enddo ; enddo
     endif
 
+    !$omp target enter data map(to: tv, tv%T, tv%frazil, tv%S)
+    !$omp target update to( h )
     if (associated(fluxes%p_surf_full)) then
+      !$omp target enter data map(to: fluxes%p_surf_full )
       call make_frazil(h, tv, G, GV, US, CS%diabatic_aux_CSp, fluxes%p_surf_full, halo=CS%halo_TS_diff)
+      !$omp target exit data map(release: fluxes%p_surf_full)
     else
       call make_frazil(h, tv, G, GV, US, CS%diabatic_aux_CSp, halo=CS%halo_TS_diff)
     endif
+    !$omp target update from( tv%frazil, tv%T )
+    !$omp target exit data map(release: tv%T, tv%S, tv%frazil, tv)
     if (showCallTree) call callTree_waypoint("done with 1st make_frazil (diabatic)")
 
     if (CS%frazil_tendency_diag) then
@@ -434,8 +449,30 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
   endif ! end CS%use_int_tides
 
   if (CS%useALEalgorithm .and. CS%use_legacy_diabatic) then
+    !$omp target update to(h)
+    ! Mapping tv%eqn_of_state alone with an if clause crashes gfortran 16.2, so map it with tv.
+    !$omp target enter data map(to: tv, tv%eqn_of_state) if (associated(tv%eqn_of_state))
+    !$omp target enter data map(to: tv, tv%T, tv%S)
+    !$omp target enter data map(to: tv%p_surf) if(associated(tv%p_surf))
+    !$omp target enter data map(to: tv%SpV_avg) if(allocated(tv%SpV_avg))
+    !$omp target enter data map(to: tv%TempxPmE) if(associated(tv%TempxPmE))
+    !$omp target enter data map(to: tv%internal_heat) if(associated(tv%internal_heat))
+    call extract_fluxes_enter_data(fluxes)
+    !$omp target enter data map(to: fluxes%netMassOut, fluxes%netMassIn)
+    !$omp target enter data map(to: fluxes%salt_left_behind) if(associated(fluxes%salt_left_behind))
+    !$omp target enter data map(to: visc%h_ML_param) if(associated(visc%h_ML_param))
     call diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
                       G, GV, US, CS, stoch_CS, Waves)
+    !$omp target exit data map(release: visc%h_ML_param) if(associated(visc%h_ML_param))
+    !$omp target exit data map(release: fluxes%salt_left_behind) if(associated(fluxes%salt_left_behind))
+    !$omp target exit data map(release: fluxes%netMassOut, fluxes%netMassIn)
+    call extract_fluxes_exit_data(fluxes)
+    !$omp target exit data map(release: tv%internal_heat) if(associated(tv%internal_heat))
+    !$omp target exit data map(release: tv%TempxPmE) if(associated(tv%TempxPmE))
+    !$omp target exit data map(release: tv%SpV_avg) if(allocated(tv%SpV_avg))
+    !$omp target exit data map(release: tv%p_surf) if(associated(tv%p_surf))
+    !$omp target exit data map(release: tv%S, tv%T, tv)
+    !$omp target exit data map(release: tv%eqn_of_state, tv) if (associated(tv%eqn_of_state))
   elseif (CS%useALEalgorithm) then
     call diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
                       G, GV, US, CS, stoch_CS, Waves)
@@ -456,6 +493,13 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
   call cpu_clock_end(id_clock_pass)
 
   call disable_averaging(CS%diag)
+
+  ! Keep the state that the density-difference MLD diagnostics use mapped from here until they are done.
+  MLD_on_device = (CS%id_MLD_003 > 0 .or. CS%id_subMLN2 > 0 .or. CS%id_mlotstsq > 0 .or. CS%MLD_param_003 .or. &
+                   CS%id_MLD_0125 > 0 .or. CS%id_MLD_user > 0)
+  !$omp target enter data map(to: tv, tv%T, tv%S) if(MLD_on_device)
+  !$omp target enter data map(to: tv%SpV_avg) if(MLD_on_device .and. allocated(tv%SpV_avg))
+
   ! Frazil formation keeps temperature above the freezing point.
   ! make_frazil is deliberately called at both the beginning and at
   ! the end of the diabatic processes.
@@ -467,11 +511,17 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
       enddo ; enddo ; enddo
     endif
 
+    !$omp target enter data map(to: tv, tv%T, tv%frazil, tv%S)
+    !$omp target update to( h )
     if (associated(fluxes%p_surf_full)) then
+      !$omp target enter data map(to: fluxes%p_surf_full)
       call make_frazil(h, tv, G, GV, US, CS%diabatic_aux_CSp, fluxes%p_surf_full)
+      !$omp target exit data map(release: fluxes%p_surf_full)
     else
       call make_frazil(h, tv, G, GV, US, CS%diabatic_aux_CSp)
     endif
+    !$omp target update from( tv%frazil, tv%T )
+    !$omp target exit data map(release: tv, tv%T, tv%frazil, tv%S)
 
     if (CS%frazil_tendency_diag) then
       call diagnose_frazil_tendency(tv, h, temp_diag, 0.5*dt, G, GV, US, CS)
@@ -518,7 +568,11 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     enddo
 
     deallocate(h_in, t_in, s_in)
+    !$omp target update to(tv%T, tv%S) if(MLD_on_device)
   endif
+
+  ! The host h may have changed since it was last copied to the device.
+  !$omp target update to(h) if(MLD_on_device)
 
   ! Diagnose mixed layer depths.
   call enable_averages(dt, Time_end, CS%diag)
@@ -526,23 +580,29 @@ subroutine diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, &
     if (CS%MLD_param_003) then
       call diagnoseMLDbyDensityDifference(CS%id_MLD_003, h, tv, 0.03*US%kg_m3_to_R, G, GV, US, CS%diag, &
                                           CS%ref_h_mld, CS%id_MLD_003_zr, CS%id_MLD_003_rr, &
+                                          CS%MLD_niblock, CS%MLD_njblock, &
                                           id_N2subML=CS%id_subMLN2, id_MLDsq=CS%id_mlotstsq, dz_subML=CS%dz_subML_N2, &
                                           MLD_out=visc%MLD_param)
       call convert_MLD_to_ML_thickness(visc%MLD_param, h, visc%h_ML_param, tv, G, GV)
     else
       call diagnoseMLDbyDensityDifference(CS%id_MLD_003, h, tv, 0.03*US%kg_m3_to_R, G, GV, US, CS%diag, &
                                           CS%ref_h_mld, CS%id_MLD_003_zr, CS%id_MLD_003_rr, &
+                                          CS%MLD_niblock, CS%MLD_njblock, &
                                           id_N2subML=CS%id_subMLN2, id_MLDsq=CS%id_mlotstsq, dz_subML=CS%dz_subML_N2)
     endif
   endif
   if (CS%id_MLD_0125 > 0) then
     call diagnoseMLDbyDensityDifference(CS%id_MLD_0125, h, tv, 0.125*US%kg_m3_to_R, G, GV, US, CS%diag, &
-                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1)
+                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1, &
+                                        niblock=CS%MLD_niblock, njblock=CS%MLD_njblock)
   endif
   if (CS%id_MLD_user > 0) then
     call diagnoseMLDbyDensityDifference(CS%id_MLD_user, h, tv, CS%MLDdensityDifference, G, GV, US, CS%diag, &
-                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1)
+                                        ref_H_MLD=0.0, id_ref_z=-1, id_ref_rho=-1, &
+                                        niblock=CS%MLD_niblock, njblock=CS%MLD_njblock)
   endif
+  !$omp target exit data map(release: tv%SpV_avg) if(MLD_on_device .and. allocated(tv%SpV_avg))
+  !$omp target exit data map(release: tv%T, tv%S, tv) if(MLD_on_device)
   if ((CS%id_MLD_EN1 > 0) .or. (CS%id_MLD_EN2 > 0) .or. (CS%id_MLD_EN3 > 0) .or. (CS%MLD_param_EN1)) then
     ! Surface Mixed Layer diagnostic
     if (CS%MLD_param_EN1) then
@@ -674,6 +734,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
 
   logical :: showCallTree ! If true, show the call tree
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -685,8 +746,6 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   g_Rho0  = GV%g_Earth_Z_T2 / GV%H_to_RZ
   H_to_pres = GV%H_to_RZ * GV%g_Earth
   alt_H_to_pres = H_to_pres * US%L_to_Z**2 * GV%Z_to_H
-
-  Kd_heat(:,:,:) = 0.0 ; Kd_salt(:,:,:) = 0.0
 
   showCallTree = callTree_showQuery()
   if (showCallTree) call callTree_enter("diabatic_ALE_legacy(), MOM_diabatic_driver.F90")
@@ -712,17 +771,29 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
 
   if (CS%Use_KdWork_diag) call Allocate_VBF_CS(G, GV, CS%VBF)
 
+  !   The column work arrays stay on the device from here through the tracer column physics.  The
+  ! state and the forcing are mapped in diabatic.
+  !$omp target enter data map(alloc: ent_s, ent_t, Kd_int, Kd_heat, Kd_salt, Kd_ePBL, dz, h_orig, &
+  !$omp                              u_h, v_h, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux, BBL_BuoyFlux)
+
+  do concurrent (K=1:nz+1, j=G%jsd:G%jed, i=G%isd:G%ied)
+    Kd_heat(i,j,K) = 0.0 ; Kd_salt(i,j,K) = 0.0
+  enddo
+
   if (CS%use_geothermal) then
     call cpu_clock_begin(id_clock_geothermal)
     call geothermal_in_place(h, tv, dt, G, GV, US, CS%geothermal, BBL_BuoyFlux, halo=CS%halo_TS_diff)
     call cpu_clock_end(id_clock_geothermal)
     if (showCallTree) call callTree_waypoint("geothermal (diabatic)")
-    if (CS%debugConservation) call MOM_state_stats('geothermal', u, v, h, tv%T, tv%S, G, GV, US)
+    if (CS%debugConservation) then
+      !$omp target update from(tv%T)
+      call MOM_state_stats('geothermal', u, v, h, tv%T, tv%S, G, GV, US)
+    endif
   endif
 
   ! Whenever thickness changes let the diag manager know, target grids
   ! for vertical remapping may need to be regenerated.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   ! Set_pen_shortwave estimates the optical properties of the water column.
   ! It will need to be modified later to include information about the
@@ -744,8 +815,10 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   call cpu_clock_begin(id_clock_set_diffusivity)
   ! Sets: Kd_int, Kd_extra_T, Kd_extra_S and visc%TKE_turb
   ! Also changes: visc%Kd_shear, visc%Kv_shear and visc%Kv_slow
-  if (CS%debug) &
+  if (CS%debug) then
+    !$omp target update from(tv%T, tv%S)
     call MOM_state_chksum("before set_diffusivity", u, v, h, G, GV, US, haloshift=CS%halo_TS_diff)
+  endif
   if (CS%double_diffuse) then
     call set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, CS%optics, visc, dt, Kd_int, G, GV, US, &
                          CS%set_diff_CSp, CS%VBF, Kd_extra_T=Kd_extra_T, Kd_extra_S=Kd_extra_S)
@@ -758,11 +831,18 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
 
 
   if (CS%debug) then
+    !$omp target update from(tv%T, tv%S, Kd_int)
     call MOM_state_chksum("after set_diffusivity ", u, v, h, G, GV, US, haloshift=0)
     call MOM_forcing_chksum("after set_diffusivity ", fluxes, G, US, haloshift=0)
     call MOM_thermovar_chksum("after set_diffusivity ", tv, G, US)
     call hchksum(Kd_Int, "after set_diffusivity Kd_Int", G%HI, haloshift=0, unscale=GV%HZ_T_to_m2_s)
   endif
+
+  ! KPP, double diffusion and CVMix convection are not ported, so they work on host copies.
+  !$omp target update from(tv%T, tv%S, Kd_int, Kd_heat, Kd_salt) &
+  !$omp   if(CS%useKPP .or. CS%double_diffuse .or. CS%use_CVMix_conv)
+  !$omp target update from(visc%Kv_shear) &
+  !$omp   if((CS%useKPP .or. CS%use_CVMix_conv) .and. associated(visc%Kv_shear))
 
   ! Set diffusivities for heat and salt separately
   if (CS%useKPP) then
@@ -907,23 +987,26 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     call calculate_CVMix_conv(h, tv, G, GV, US, CS%CVMix_conv, BLD, Kd_int, visc%Kv_shear)
   endif
 
+  !$omp target update to(tv%T, tv%S, Kd_int, Kd_heat, Kd_salt) &
+  !$omp   if(CS%useKPP .or. CS%double_diffuse .or. CS%use_CVMix_conv)
+
   ! Find the vertical distances across layers.
-  call thickness_to_dz(h, tv, dz, G, GV, US)
+  call thickness_to_dz(h, tv, dz, G, GV, US, do_offload=.true.)
 
   ! This block sets ent_t and ent_s from h and Kd_int.
-  do j=js,je ; do i=is,ie
+  do concurrent (j=js:je, i=is:ie)
     ent_s(i,j,1) = 0.0 ; ent_s(i,j,nz+1) = 0.0
     ent_t(i,j,1) = 0.0 ; ent_t(i,j,nz+1) = 0.0
-  enddo ; enddo
-  !$OMP parallel do default(shared)  private(I_dzval)
-  do K=2,nz ; do j=js,je ; do i=is,ie
+  enddo
+  do concurrent (K=2:nz, j=js:je, i=is:ie) DO_LOCALITY(local(I_dzval))
     I_dzval = 1.0 / (dz_neglect + 0.5*(dz(i,j,k-1) + dz(i,j,k)))
     ent_s(i,j,K) = dt * I_dzval * Kd_int(i,j,K)
     ent_t(i,j,K) = ent_s(i,j,K)
-  enddo ; enddo ; enddo
+  enddo
   if (showCallTree) call callTree_waypoint("done setting ent_s and ent_t from Kd_int (diabatic)")
 
   if (CS%debug) then
+    !$omp target update from(ent_s)
     call MOM_forcing_chksum("after calc_entrain ", fluxes, G, US, haloshift=0)
     call MOM_thermovar_chksum("after calc_entrain ", tv, G, US)
     call MOM_state_chksum("after calc_entrain ", u, v, h, G, GV, US, haloshift=0)
@@ -931,10 +1014,11 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   endif
 
   ! Save fields before boundary forcing is applied for tendency diagnostics
-  do k=1,nz ; do j=js,je ; do i=is,ie
+  do concurrent (k=1:nz, j=js:je, i=is:ie)
     h_orig(i,j,k) = h(i,j,k)
-  enddo ; enddo ; enddo
+  enddo
   if (CS%boundary_forcing_tendency_diag) then
+    !$omp target update from(tv%T, tv%S)
     do k=1,nz ; do j=js,je ; do i=is,ie
       temp_diag(i,j,k) = tv%T(i,j,k)
       saln_diag(i,j,k) = tv%S(i,j,k)
@@ -947,13 +1031,19 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
 
   if (CS%use_energetic_PBL) then
 
-    skinbuoyflux(:,:) = 0.0
+    do concurrent (j=G%jsd:G%jed, i=G%isd:G%ied)
+      SkinBuoyFlux(i,j) = 0.0
+    enddo
     call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
             optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
             CS%minimum_forcing_depth, CS%shelf_forcing_depth, cTKE, dSV_dT, dSV_dS, &
             SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param)
 
+    !   energetic_PBL and the routines that use its mixed layer depth are not ported yet, so they
+    ! work on host copies of their inputs.
+    !$omp target update from(h, tv%T, tv%S, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux, BBL_BuoyFlux)
     if (CS%debug) then
+      !$omp target update from(ent_t, ent_s)
       call hchksum(ent_t, "after applyBoundaryFluxes ent_t", G%HI, haloshift=0, unscale=GV%H_to_mks)
       call hchksum(ent_s, "after applyBoundaryFluxes ent_s", G%HI, haloshift=0, unscale=GV%H_to_mks)
       call hchksum(cTKE, "after applyBoundaryFluxes cTKE", G%HI, haloshift=0, &
@@ -970,6 +1060,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     endif
 
     call find_uv_at_h(u, v, h, u_h, v_h, G, GV, US)
+    !$omp target update from(u_h, v_h)
     call energetic_PBL(h, u_h, v_h, tv, fluxes, visc, dt, Kd_ePBL, G, GV, US, &
                        CS%ePBL, stoch_CS, dSV_dT, dSV_dS, cTKE, SkinBuoyFlux, BBL_BuoyFlux, waves=waves)
 
@@ -979,12 +1070,15 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
     if (CS%MLD_param_ePBL) visc%h_ML_param = visc%h_ML
     if (associated(visc%sfc_buoy_flx)) visc%sfc_buoy_flx(:,:) = SkinBuoyFlux(:,:)
+    !$omp target update to(Kd_ePBL)
+    ! KPP and CVMix convection change visc%Kv_shear on the host.
+    !$omp target update to(visc%Kv_shear) if(CS%useKPP .or. CS%use_CVMix_conv)
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
-    call thickness_to_dz(h, tv, dz, G, GV, US)
+    call thickness_to_dz(h, tv, dz, G, GV, US, do_offload=.true.)
 
     ! Augment the diffusivities and viscosity due to those diagnosed in energetic_PBL.
-    do K=2,nz ; do j=js,je ; do i=is,ie
+    do concurrent (K=2:nz, j=js:je, i=is:ie) DO_LOCALITY(local(Kd_add_here, Ent_int))
       if (CS%ePBL_is_additive) then
         Kd_add_here = Kd_ePBL(i,j,K)
         visc%Kv_shear(i,j,K) = visc%Kv_shear(i,j,K) + CS%ePBL_Prandtl*Kd_ePBL(i,j,K)
@@ -1001,9 +1095,10 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
       Kd_heat(i,j,K) = Kd_heat(i,j,K) + Kd_int(i,j,K)
       Kd_salt(i,j,K) = Kd_salt(i,j,K) + Kd_int(i,j,K)
 
-    enddo ; enddo ; enddo
+    enddo
 
     if (CS%debug) then
+      !$omp target update from(ent_t, ent_s, Kd_ePBL)
       call hchksum(ent_t, "after ePBL ent_t", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(ent_s, "after ePBL ent_s", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(Kd_ePBL, "after ePBL Kd_ePBL", G%HI, haloshift=0, unscale=GV%HZ_T_to_m2_s)
@@ -1016,7 +1111,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
                                   MLD_h=visc%h_ML_param)
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
-    call thickness_to_dz(h, tv, dz, G, GV, US)
+    call thickness_to_dz(h, tv, dz, G, GV, US, do_offload=.true.)
 
   endif   ! endif for CS%use_energetic_PBL
 
@@ -1024,19 +1119,26 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   ! At this point, the diagnostic grids have not been updated since the call to the boundary layer scheme
   !  so all tendency diagnostics need to be posted on h_orig, and grids rebuilt afterwards
   if (CS%boundary_forcing_tendency_diag) then
+    !$omp target update from(h, tv%T, tv%S, h_orig)
     call diagnose_boundary_forcing_tendency(tv, h, temp_diag, saln_diag, h_orig, dt, G, GV, US, CS)
     if (CS%id_boundary_forcing_h > 0) call post_data(CS%id_boundary_forcing_h, h, CS%diag, alt_h=h_orig)
   endif
   ! Boundary fluxes may have changed T, S, and h
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
   call cpu_clock_end(id_clock_remap)
   if (CS%debug) then
+    !$omp target update from(h, tv%T, tv%S)
+    !$omp target update from(tv%TempxPmE) if(associated(tv%TempxPmE))
+    call extract_fluxes_update_host(fluxes)
     call MOM_forcing_chksum("after applyBoundaryFluxes ", fluxes, G, US, haloshift=0)
     call MOM_thermovar_chksum("after applyBoundaryFluxes ", tv, G, US)
     call MOM_state_chksum("after applyBoundaryFluxes ", u, v, h, G, GV, US, haloshift=0)
   endif
   if (showCallTree) call callTree_waypoint("done with applyBoundaryFluxes (diabatic)")
-  if (CS%debugConservation)  call MOM_state_stats('applyBoundaryFluxes', u, v, h, tv%T, tv%S, G, GV, US)
+  if (CS%debugConservation) then
+    !$omp target update from(h, tv%T, tv%S)
+    call MOM_state_stats('applyBoundaryFluxes', u, v, h, tv%T, tv%S, G, GV, US)
+  endif
 
   if (CS%debug) then
     call MOM_state_chksum("after negative check ", u, v, h, G, GV, US, haloshift=0)
@@ -1050,6 +1152,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   if (associated(tv%T)) then
 
     if (CS%debug) then
+      !$omp target update from(ent_t, ent_s)
       call hchksum(ent_t, "before triDiagTS ent_t ", G%HI, haloshift=0, unscale=GV%H_to_MKS)
       call hchksum(ent_s, "before triDiagTS ent_s ", G%HI, haloshift=0, unscale=GV%H_to_MKS)
     endif
@@ -1061,10 +1164,14 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     !  from this limitation, in which case we can let salinity=0 and still
     !  have salt conserved with SIS2 ice. So for SIS2, we can run with
     !  BOUND_SALINITY=False in MOM.F90.
-    if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+    if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+      !$omp target enter data map(to: tv%salt_deficit)
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+      !$omp target exit data map(from: tv%salt_deficit)
+    endif
 
     if (CS%diabatic_diff_tendency_diag) then
+      !$omp target update from(tv%T, tv%S)
       do k=1,nz ; do j=js,je ; do i=is,ie
         temp_diag(i,j,k) = tv%T(i,j,k)
         saln_diag(i,j,k) = tv%S(i,j,k)
@@ -1072,18 +1179,20 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     endif
 
     ! Changes T and S via the tridiagonal solver; no change to h
-    do k=1,nz ; do j=js,je ; do i=is,ie
-      ent_t(i,j,K) = ent_s(i,j,K) ; ent_t(i,j,K+1) = ent_s(i,j,K+1)
-    enddo ; enddo ; enddo
+    do concurrent (K=1:nz+1, j=js:je, i=is:ie)
+      ent_t(i,j,K) = ent_s(i,j,K)
+    enddo
     if (CS%tracer_tridiag) then
-      call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
-      call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+      call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+      call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+      call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
     else
-      call triDiagTS_Eulerian(G, GV, is, ie, js, je, h, ent_s, tv%T, tv%S)
+      call triDiagTS_Eulerian(G, GV, CS%diabatic_aux_CSp, is, ie, js, je, h, ent_s, tv%T, tv%S)
     endif
 
     ! diagnose temperature, salinity, heat, and salt tendencies
     if (CS%diabatic_diff_tendency_diag) then
+      !$omp target update from(h, tv%T, tv%S)
       call diagnose_diabatic_diff_tendency(tv, h, temp_diag, saln_diag, dt, G, GV, US, CS)
       if (CS%id_diabatic_diff_h > 0) call post_data(CS%id_diabatic_diff_h, h, CS%diag, alt_h=h)
     endif
@@ -1094,18 +1203,27 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
 
   endif  ! endif corresponding to if (associated(tv%T))
 
-  if (CS%debugConservation) call MOM_state_stats('triDiagTS', u, v, h, tv%T, tv%S, G, GV, US)
+  if (CS%debugConservation) then
+    !$omp target update from(h, tv%T, tv%S)
+    call MOM_state_stats('triDiagTS', u, v, h, tv%T, tv%S, G, GV, US)
+  endif
 
   if (CS%debug) then
+    !$omp target update from(h, tv%T, tv%S)
+    !$omp target update from(tv%TempxPmE) if(associated(tv%TempxPmE))
     call MOM_state_chksum("after mixed layer ", u, v, h, G, GV, US, haloshift=0)
     call MOM_thermovar_chksum("after mixed layer ", tv, G, US)
   endif
 
   ! Whenever thickness changes let the diag manager know, as the
   ! target grids for vertical remapping may need to be regenerated.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   ! Set diffusivities for VBF diagnostics if enabled
+  !$omp target update from(Kd_ePBL) if(associated(CS%VBF%Kd_ePBL) .or. (CS%id_Kd_ePBL > 0))
+  !$omp target update from(Kd_heat) if(associated(CS%VBF%Kd_temp) .or. (CS%id_Kd_heat > 0))
+  !$omp target update from(Kd_salt) if(associated(CS%VBF%Kd_salt) .or. (CS%id_Kd_salt > 0))
+  !$omp target update from(Kd_int) if(CS%id_Kd_int > 0)
   if (CS%use_energetic_PBL .and. associated(CS%VBF%Kd_ePBL)) CS%VBF%Kd_ePBL(:,:,:) = Kd_ePBL(:,:,:)
   if (associated(CS%VBF%Kd_temp)) CS%VBF%Kd_temp(:,:,:) = Kd_heat(:,:,:)
   if (associated(CS%VBF%Kd_salt)) CS%VBF%Kd_salt(:,:,:) = Kd_salt(:,:,:)
@@ -1117,6 +1235,10 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   if (CS%id_Kd_salt > 0) call post_data(CS%id_Kd_salt, Kd_salt, CS%diag)
   if (CS%id_Kd_ePBL > 0) call post_data(CS%id_Kd_ePBL, Kd_ePBL, CS%diag)
 
+  !$omp target update from(ent_s) if((CS%id_ea > 0) .or. (CS%id_eb > 0) .or. (CS%id_ea_s > 0) .or. &
+  !$omp                              (CS%id_eb_s > 0) .or. (CS%id_Sdif > 0))
+  !$omp target update from(ent_t) if((CS%id_ea_t > 0) .or. (CS%id_eb_t > 0) .or. (CS%id_Tdif > 0))
+  !$omp target update from(tv%T, tv%S) if((CS%id_Tdif > 0) .or. (CS%id_Sdif > 0))
   if (CS%id_ea   > 0) call post_data(CS%id_ea,   ent_s(:,:,1:nz), CS%diag)
   if (CS%id_eb   > 0) call post_data(CS%id_eb,   ent_s(:,:,2:nz+1), CS%diag)
   if (CS%id_ea_t > 0) call post_data(CS%id_ea_t, ent_t(:,:,1:nz), CS%diag)
@@ -1146,6 +1268,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   endif
 
   if (CS%Use_KdWork_diag .or. CS%Use_N2_diag) then
+    !$omp target update from(h, tv%T, tv%S, dz)
     N2_salt(:,:,:) = 0.0
     N2_temp(:,:,:) = 0.0
     !Compute N2 and don't mask negatives here
@@ -1210,6 +1333,8 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   ! mixing of passive tracers from massless boundary layers to interior
   call cpu_clock_begin(id_clock_tracers)
 
+  !$omp target update from(h, ent_s, dz) &
+  !$omp   if(CS%mix_boundary_tracer_ALE .or. (CS%double_diffuse .and. .not.CS%mix_boundary_tracers))
   if (CS%mix_boundary_tracer_ALE) then
     Tr_ea_BBL = sqrt(dt * CS%Kd_BBL_tr)
 
@@ -1262,6 +1387,17 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
       ent_s(i,j,K) = ent_s(i,j,K) + add_ent
     enddo ; enddo ; enddo
   endif  ! (CS%mix_boundary_tracers)
+  !$omp target update to(ent_s) &
+  !$omp   if(CS%mix_boundary_tracer_ALE .or. (CS%double_diffuse .and. .not.CS%mix_boundary_tracers))
+
+  !   The rest of the routine is on the host.  The tracer packages copy back the h_orig and ent_s
+  ! that they read on the host themselves.
+  !$omp target update from(h, tv%T, tv%S)
+  !$omp target update from(tv%TempxPmE) if(associated(tv%TempxPmE))
+  !$omp target update from(tv%internal_heat) if(associated(tv%internal_heat))
+  !$omp target update from(fluxes%netMassIn, fluxes%netMassOut)
+  call extract_fluxes_update_host(fluxes)
+  !$omp target update from(visc%Kv_shear) if(CS%use_energetic_PBL .and. associated(visc%Kv_shear))
 
   ! For passive tracers, the changes in thickness due to boundary fluxes has yet to be applied
   call call_tracer_column_fns(h_orig, h, ent_s(:,:,1:nz), ent_s(:,:,2:nz+1), fluxes, BLD, dt, &
@@ -1271,6 +1407,9 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
                               evap_CFL_limit=CS%evap_CFL_limit, &
                               minimum_forcing_depth=CS%minimum_forcing_depth, h_BL=visc%h_ML, &
                               prediabatic_T=CS%prediabatic_T, prediabatic_S=CS%prediabatic_S)
+
+  !$omp target exit data map(delete: ent_s, ent_t, Kd_int, Kd_heat, Kd_salt, Kd_ePBL, dz, h_orig, &
+  !$omp                              u_h, v_h, cTKE, dSV_dT, dSV_dS, SkinBuoyFlux, BBL_BuoyFlux)
 
   call cpu_clock_end(id_clock_tracers)
 
@@ -1409,6 +1548,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
 
   logical :: showCallTree ! If true, show the call tree
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, isd, ied, jsd, jed, Isq, Ieq, Jsq, Jeq, nz
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -1454,7 +1594,14 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
   if (CS%use_geothermal) then
     call cpu_clock_begin(id_clock_geothermal)
+    !$omp target update to(h)
+    !$omp target enter data map(to: tv, tv%T, tv%S) map(alloc: BBL_buoyflux)
+    !$omp target enter data map(to: tv%internal_heat) if(associated(tv%internal_heat))
     call geothermal_in_place(h, tv, dt, G, GV, US, CS%geothermal, BBL_buoyflux, halo=CS%halo_TS_diff)
+    !$omp target update from(tv%T, BBL_buoyflux)
+    !$omp target update from(tv%internal_heat) if(associated(tv%internal_heat))
+    !$omp target exit data map(release: tv%internal_heat) if(associated(tv%internal_heat))
+    !$omp target exit data map(release: BBL_buoyflux, tv%S, tv%T, tv)
     call cpu_clock_end(id_clock_geothermal)
     if (showCallTree) call callTree_waypoint("geothermal (diabatic)")
     if (CS%debugConservation) call MOM_state_stats('geothermal', u, v, h, tv%T, tv%S, G, GV, US)
@@ -1462,7 +1609,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
   ! Whenever thickness changes let the diag manager know, target grids
   ! for vertical remapping may need to be regenerated.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   ! Set_pen_shortwave estimates the optical properties of the water column.
   ! It will need to be modified later to include information about the
@@ -1472,6 +1619,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
   if (CS%debug) call MOM_state_chksum("before find_uv_at_h", u, v, h, G, GV, US, haloshift=0)
 
+  !$omp target enter data map(alloc: u_h, v_h) if (CS%use_kappa_shear .or. CS%use_CVMix_shear)
   if (CS%use_kappa_shear .or. CS%use_CVMix_shear) then
     if (CS%use_geothermal) then
       call find_uv_at_h(u, v, h, u_h, v_h, G, GV, US, zero_mix=.true.)
@@ -1486,6 +1634,11 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   ! Also changes: visc%Kd_shear, visc%Kv_shear and visc%Kv_slow
   if (CS%debug) &
     call MOM_state_chksum("before set_diffusivity", u, v, h, G, GV, US, haloshift=CS%halo_TS_diff)
+  ! Mapping tv%eqn_of_state alone with an if clause crashes gfortran 16.2, so map it with tv.
+  !$omp target enter data map(to: tv, tv%eqn_of_state) if (associated(tv%eqn_of_state))
+  !$omp target enter data map(to: tv%T, tv%S) if (associated(tv%T))
+  !$omp target enter data map(to: tv%p_surf) if (associated(tv%p_surf))
+  !$omp target enter data map(to: tv%SpV_avg) if (allocated(tv%SpV_avg))
   if (CS%double_diffuse) then
     call set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, CS%optics, visc, dt, Kd_heat, G, GV, US, &
                          CS%set_diff_CSp, CS%VBF, Kd_extra_T=Kd_extra_T, Kd_extra_S=Kd_extra_S)
@@ -1493,6 +1646,12 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     call set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, CS%optics, visc, dt, Kd_heat, G, GV, US, &
                          CS%set_diff_CSp, CS%VBF)
   endif
+  !$omp target exit data map(release: tv%SpV_avg) if (allocated(tv%SpV_avg))
+  !$omp target exit data map(release: tv%p_surf) if (associated(tv%p_surf))
+  !$omp target exit data map(release: tv%T, tv%S) if (associated(tv%T))
+  !$omp target exit data map(release: tv%eqn_of_state, tv) if (associated(tv%eqn_of_state))
+  !$omp target exit data map(delete: u_h, v_h) if (CS%use_kappa_shear .or. CS%use_CVMix_shear)
+  !$omp target update from(visc%Kv_shear) if (associated(visc%Kv_shear))
   call cpu_clock_end(id_clock_set_diffusivity)
   if (showCallTree) call callTree_waypoint("done with set_diffusivity (diabatic)")
 
@@ -1627,13 +1786,35 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   ! Changes made to following fields:  h, tv%T and tv%S.
   call cpu_clock_begin(id_clock_remap)
 
+  !   The state and the forcing fields that applyBoundaryFluxesInOut works with are moved onto
+  ! the device here, rather than inside that routine, so that the transfers that remain are
+  ! visible at the call site.  Each pointer or allocatable component is mapped under the same
+  ! test that gates its use, because an unassociated pointer component can not be mapped.
+  !$omp target update to(h)
+  !$omp target enter data map(to: tv, tv%T, tv%S)
+  !$omp target enter data map(to: tv%p_surf) if(associated(tv%p_surf))
+  !$omp target enter data map(to: tv%SpV_avg) if(allocated(tv%SpV_avg))
+  !$omp target enter data map(to: tv%TempxPmE) if(associated(tv%TempxPmE))
+  call extract_fluxes_enter_data(fluxes)
+  !$omp target enter data map(to: fluxes%netMassOut, fluxes%netMassIn)
+  !$omp target enter data map(to: fluxes%salt_left_behind) if(associated(fluxes%salt_left_behind))
+  !$omp target enter data map(to: visc%h_ML_param) if(associated(visc%h_ML_param))
   if (CS%use_energetic_PBL) then
 
     skinbuoyflux(:,:) = 0.0
+    !   cTKE, dSV_dT, dSV_dS and SkinBuoyFlux are outputs of applyBoundaryFluxesInOut, which
+    ! sets them all on the device, so they only need device storage here.
+    !$omp target enter data map(alloc: SkinBuoyFlux, cTKE, dSV_dT, dSV_dS)
     call applyBoundaryFluxesInOut(CS%diabatic_aux_CSp, G, GV, US, dt, fluxes, CS%optics, &
             optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, CS%evap_CFL_limit, &
             CS%minimum_forcing_depth, CS%shelf_forcing_depth, cTKE, dSV_dT, dSV_dS, &
             SkinBuoyFlux=SkinBuoyFlux, MLD_h=visc%h_ML_param)
+    !$omp target update from(SkinBuoyFlux, cTKE, dSV_dT, dSV_dS)
+    !$omp target update from(tv%T, tv%S, h)
+    !$omp target update from(fluxes%netMassIn, fluxes%netMassOut)
+    !$omp target update from(tv%TempxPmE) if(associated(tv%TempxPmE))
+    call extract_fluxes_update_host(fluxes)
+    !$omp target exit data map(delete: SkinBuoyFlux, cTKE, dSV_dT, dSV_dS)
 
     if (CS%debug) then
       call hchksum(ent_t, "after applyBoundaryFluxes ent_t", G%HI, haloshift=0, unscale=GV%H_to_MKS)
@@ -1682,8 +1863,23 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                                   optics_nbands(CS%optics), h, tv, CS%aggregate_FW_forcing, &
                                   CS%evap_CFL_limit, CS%minimum_forcing_depth, CS%shelf_forcing_depth, &
                                   MLD_h=visc%h_ML_param)
+    !$omp target update from(tv%T, tv%S, h)
+    !$omp target update from(fluxes%netMassIn, fluxes%netMassOut)
+    !$omp target update from(tv%TempxPmE) if(associated(tv%TempxPmE))
+    call extract_fluxes_update_host(fluxes)
 
   endif   ! endif for CS%use_energetic_PBL
+  !   Release the state and the forcing, in the reverse of the order in which they were mapped.
+  ! Nothing is copied back here, because everything that the device wrote has already been
+  ! brought back with a target update above.
+  !$omp target exit data map(release: visc%h_ML_param) if(associated(visc%h_ML_param))
+  !$omp target exit data map(release: fluxes%salt_left_behind) if(associated(fluxes%salt_left_behind))
+  !$omp target exit data map(release: fluxes%netMassOut, fluxes%netMassIn)
+  call extract_fluxes_exit_data(fluxes)
+  !$omp target exit data map(release: tv%TempxPmE) if(associated(tv%TempxPmE))
+  !$omp target exit data map(release: tv%SpV_avg) if(allocated(tv%SpV_avg))
+  !$omp target exit data map(release: tv%p_surf) if(associated(tv%p_surf))
+  !$omp target exit data map(release: tv%S, tv%T, tv)
 
   ! diagnose the tendencies due to boundary forcing
   ! At this point, the diagnostic grids have not been updated since the call to the boundary layer scheme
@@ -1693,7 +1889,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     if (CS%id_boundary_forcing_h > 0) call post_data(CS%id_boundary_forcing_h, h, CS%diag, alt_h=h_orig)
   endif
   ! Boundary fluxes may have changed T, S, and h
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
   call cpu_clock_end(id_clock_remap)
   if (CS%debug) then
     call MOM_forcing_chksum("after applyBoundaryFluxes ", fluxes, G, US, haloshift=0)
@@ -1715,43 +1911,60 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     endif
 
     call cpu_clock_begin(id_clock_tridiag)
+
+    !$omp target update to(h)
+    !$omp target enter data map(to: tv, tv%T, tv%S, tv%SpV_avg, Kd_heat, Kd_salt, ent_s) map(alloc: ent_t, dz)
+    !$omp target enter data map(alloc: temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
+
     !  Keep salinity from falling below a small but positive threshold.
     !  This constraint is needed for SIS1 ice model, which can extract
     !  more salt than is present in the ocean. SIS2 does not suffer
     !  from this limitation, in which case we can let salinity=0 and still
     !  have salt conserved with SIS2 ice. So for SIS2, we can run with
     !  BOUND_SALINITY=False in MOM.F90.
-    if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+    if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+      !$omp target enter data map(to: tv%salt_deficit)
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+      !$omp target exit data map(from: tv%salt_deficit)
+    endif
 
     if (CS%diabatic_diff_tendency_diag) then
-      do k=1,nz ; do j=js,je ; do i=is,ie
+      do concurrent (k=1:nz, j=js:je, i=is:ie)
         temp_diag(i,j,k) = tv%T(i,j,k)
         saln_diag(i,j,k) = tv%S(i,j,k)
-      enddo ; enddo ; enddo
+      enddo
     endif
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
-    call thickness_to_dz(h, tv, dz, G, GV, US)
+    call thickness_to_dz(h, tv, dz, G, GV, US, do_offload=.true.)
 
     ! set ent_t=dt*Kd_heat/h_int and est_s=dt*Kd_salt/h_int on interfaces for use in the tridiagonal solver.
-    do j=js,je ; do i=is,ie
+    do concurrent (j=js:je, i=is:ie)
       ent_t(i,j,1) = 0. ; ent_t(i,j,nz+1) = 0.
       ent_s(i,j,1) = 0. ; ent_s(i,j,nz+1) = 0.
-    enddo ; enddo
+    enddo
 
-    !$OMP parallel do default(shared) private(I_dzval)
-    do K=2,nz ; do j=js,je ; do i=is,ie
+    do concurrent (K=2:nz, j=js:je, i=is:ie) DO_LOCALITY(local(I_dzval))
       I_dzval = 1.0 / (dz_neglect + 0.5*(dz(i,j,k-1) + dz(i,j,k)))
       ent_t(i,j,K) = dt * I_dzval * Kd_heat(i,j,k)
       ent_s(i,j,K) = dt * I_dzval * Kd_salt(i,j,k)
-    enddo ; enddo ; enddo
+    enddo
     if (showCallTree) call callTree_waypoint("done setting ent_t and ent_t from Kd_heat and " //&
                                              "Kd_salt (diabatic_ALE)")
 
     ! Changes T and S via the tridiagonal solver; no change to h
-    call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
-    call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+    call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+    call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+    call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
+
+    !$omp target update from(dz) if(CS%mix_boundary_tracer_ALE .or. CS%Use_KdWork_diag .or. CS%Use_N2_diag)
+    !$omp target update from(ent_t) if((CS%id_ea_t > 0) .or. (CS%id_eb_t > 0) .or. (CS%id_Tdif > 0))
+    !$omp target update from(temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
+    !$omp target exit data map(delete: temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
+    !$omp target exit data map(from: tv%T, tv%S, ent_s)
+    !$omp target exit data map(release: tv%SpV_avg, Kd_heat, Kd_salt)
+    !$omp target exit data map(release: tv)
+    !$omp target exit data map(delete: ent_t, dz)
 
     ! In ALE-mode, layer thicknesses do not change. Therefore, we can use h below
     if (CS%diabatic_diff_tendency_diag) then
@@ -1772,7 +1985,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
 
   ! Whenever thickness changes let the diag manager know, as the
   ! target grids for vertical remapping may need to be regenerated.
-  call diag_update_remap_grids(CS%diag)
+  call diag_update_remap_grids(CS%diag, state_on_device=.true.)
 
   ! Set diffusivities for VBF diagnostics if enabled
   if (CS%use_energetic_PBL .and. associated(CS%VBF%Kd_ePBL)) CS%VBF%Kd_ePBL(:,:,:) = Kd_ePBL(:,:,:)
@@ -1916,6 +2129,10 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   endif  ! (CS%mix_boundary_tracer_ALE)
 
   ! For passive tracers, the changes in thickness due to boundary fluxes has yet to be applied
+  !   ent_s is mapped as a whole, because the two overlapping sections of it that are passed as
+  ! ea and eb could not be mapped separately.
+  !$omp target update to(h)
+  !$omp target enter data map(to: h_orig, ent_s)
   call call_tracer_column_fns(h_orig, h, ent_s(:,:,1:nz), ent_s(:,:,2:nz+1), fluxes, BLD, dt, &
                               G, GV, US, tv, CS%optics, CS%tracer_flow_CSp, CS%debug, &
                               KPP_CSp=CS%KPP_CSp, &
@@ -1923,6 +2140,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
                               evap_CFL_limit=CS%evap_CFL_limit, &
                               minimum_forcing_depth=CS%minimum_forcing_depth, h_BL=visc%h_ML, &
                               prediabatic_T=CS%prediabatic_T, prediabatic_S=CS%prediabatic_S)
+  !$omp target exit data map(delete: h_orig, ent_s)
 
   call cpu_clock_end(id_clock_tracers)
 
@@ -2078,6 +2296,7 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
   integer :: dir_flag     ! An integer encoding the directions in which to do halo updates.
   logical :: showCallTree ! If true, show the call tree
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz, nkmb, halo
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -2086,6 +2305,8 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
   h_neglect = GV%H_subroundoff
   dz_neglect = GV%dZ_subroundoff ; dz_neglect2 = dz_neglect*dz_neglect
   Kd_heat(:,:,:) = 0.0 ; Kd_salt(:,:,:) = 0.0
+
+  !$omp target enter data map(alloc: Kd_lay)
 
   showCallTree = callTree_showQuery()
   if (showCallTree) call callTree_enter("layered_diabatic(), MOM_diabatic_driver.F90")
@@ -2153,6 +2374,8 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
         if (associated(visc%h_ML)) visc%h_ML(:,:) = h_MLD(:,:)
         if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
       endif
+      ! bulkmixedlayer changes h on the host, but set_diffusivity uses it on the device.
+      !$omp target update to(h)
 
       !  Keep salinity from falling below a small but positive threshold.
       !  This constraint is needed for SIS1 ice model, which can extract
@@ -2160,8 +2383,12 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
       call cpu_clock_end(id_clock_mixedlayer)
       if (CS%debug) then
         call MOM_state_chksum("After mixedlayer ", u, v, h, G, GV, US, haloshift=0)
@@ -2174,6 +2401,7 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
 
   if (CS%debug) &
     call MOM_state_chksum("before find_uv_at_h", u, v, h, G, GV, US, haloshift=0)
+  !$omp target enter data map(alloc: u_h, v_h) if (CS%use_kappa_shear .or. CS%use_CVMix_shear)
   if (CS%use_kappa_shear .or. CS%use_CVMix_shear) then
     if ((CS%ML_mix_first > 0.0) .or. CS%use_geothermal) then
       call find_uv_at_h(u, v, h_orig, u_h, v_h, G, GV, US, eaml, ebml)
@@ -2203,6 +2431,11 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
 
   if (CS%debug) &
     call MOM_state_chksum("before set_diffusivity", u, v, h, G, GV, US, haloshift=CS%halo_TS_diff)
+  ! Mapping tv%eqn_of_state alone with an if clause crashes gfortran 16.2, so map it with tv.
+  !$omp target enter data map(to: tv, tv%eqn_of_state) if (associated(tv%eqn_of_state))
+  !$omp target enter data map(to: tv%T, tv%S) if (associated(tv%T))
+  !$omp target enter data map(to: tv%p_surf) if (associated(tv%p_surf))
+  !$omp target enter data map(to: tv%SpV_avg) if (allocated(tv%SpV_avg))
   if (CS%double_diffuse) then
     call set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, CS%optics, visc, dt, Kd_int, G, GV, US, &
                          CS%set_diff_CSp, CS%VBF, Kd_lay=Kd_lay, Kd_extra_T=Kd_extra_T, Kd_extra_S=Kd_extra_S)
@@ -2210,6 +2443,14 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
     call set_diffusivity(u, v, h, u_h, v_h, tv, fluxes, CS%optics, visc, dt, Kd_int, G, GV, US, &
                          CS%set_diff_CSp, CS%VBF, Kd_lay=Kd_lay)
   endif
+  !$omp target exit data map(release: tv%SpV_avg) if (allocated(tv%SpV_avg))
+  !$omp target exit data map(release: tv%p_surf) if (associated(tv%p_surf))
+  !$omp target exit data map(release: tv%T, tv%S) if (associated(tv%T))
+  !$omp target exit data map(release: tv%eqn_of_state, tv) if (associated(tv%eqn_of_state))
+  !$omp target exit data map(delete: u_h, v_h) if (CS%use_kappa_shear .or. CS%use_CVMix_shear)
+  !$omp target update from(Kd_lay)
+  !$omp target update from(visc%Kv_shear) if (associated(visc%Kv_shear))
+
   call cpu_clock_end(id_clock_set_diffusivity)
   if (showCallTree) call callTree_waypoint("done with set_diffusivity (diabatic)")
 
@@ -2510,10 +2751,21 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
         ! between the buffer layers and the interior.
         ! Changes: T, S
         if (CS%tracer_tridiag) then
-          call tracer_vertdiff(hold, ea, eb, dt, tv%T, G, GV)
-          call tracer_vertdiff(hold, ea, eb, dt, tv%S, G, GV)
+          !$omp target enter data map(to: hold, ea, eb)
+          !$omp target enter data map(to: tv, tv%T, tv%S)
+          call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+          call tracer_vertdiff(hold, ea, eb, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+          call tracer_vertdiff(hold, ea, eb, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
+          !$omp target exit data map(delete: hold, ea, eb)
+          !$omp target update from(tv%T, tv%S)
+          !$omp target exit data map(release: tv%T, tv%S, tv)
         else
-          call triDiagTS(G, GV, is, ie, js, je, hold, ea, eb, tv%T, tv%S)
+          !$omp target enter data map(to: hold, ea, eb)
+          !$omp target enter data map(to: tv, tv%T, tv%S)
+          call triDiagTS(G, GV, CS%diabatic_aux_CSp, is, ie, js, je, hold, ea, eb, tv%T, tv%S)
+          !$omp target exit data map(delete: hold, ea, eb)
+          !$omp target update from(tv%T, tv%S)
+          !$omp target exit data map(release: tv%T, tv%S, tv)
         endif
       endif ! massless_match_targets
       call cpu_clock_end(id_clock_tridiag)
@@ -2563,8 +2815,13 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target update to(h)
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
 
       call cpu_clock_end(id_clock_mixedlayer)
       if (showCallTree) call callTree_waypoint("done with 2nd bulkmixedlayer (diabatic)")
@@ -2588,8 +2845,13 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target update to(h)
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
 
       if (CS%diabatic_diff_tendency_diag) then
         do k=1,nz ; do j=js,je ; do i=is,ie
@@ -2600,10 +2862,21 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
 
       ! Changes T and S via the tridiagonal solver; no change to h
       if (CS%tracer_tridiag) then
-        call tracer_vertdiff(hold, ea, eb, dt, tv%T, G, GV)
-        call tracer_vertdiff(hold, ea, eb, dt, tv%S, G, GV)
+        !$omp target enter data map(to: hold, ea, eb)
+        !$omp target enter data map(to: tv, tv%T, tv%S)
+        call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+        call tracer_vertdiff(hold, ea, eb, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+        call tracer_vertdiff(hold, ea, eb, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
+        !$omp target exit data map(delete: hold, ea, eb)
+        !$omp target update from(tv%T, tv%S)
+        !$omp target exit data map(release: tv%T, tv%S, tv)
       else
-        call triDiagTS(G, GV, is, ie, js, je, hold, ea, eb, tv%T, tv%S)
+        !$omp target enter data map(to: hold, ea, eb)
+        !$omp target enter data map(to: tv, tv%T, tv%S)
+        call triDiagTS(G, GV, CS%diabatic_aux_CSp, is, ie, js, je, hold, ea, eb, tv%T, tv%S)
+        !$omp target exit data map(delete: hold, ea, eb)
+        !$omp target update from(tv%T, tv%S)
+        !$omp target exit data map(release: tv%T, tv%S, tv)
       endif
 
       ! diagnose temperature, salinity, heat, and salt tendencies
@@ -2727,9 +3000,11 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
 
     enddo
 
+    !$omp target enter data map(to: hold, eatr, ebtr)
     call call_tracer_column_fns(hold, h, eatr, ebtr, fluxes, BLD, dt, G, GV, US, tv, &
                               CS%optics, CS%tracer_flow_CSp, CS%debug, &
                               KPP_CSp=CS%KPP_CSp, nonLocalTrans=KPP_NLTscalar, h_BL=visc%h_ML)
+    !$omp target exit data map(delete: hold, eatr, ebtr)
 
   elseif (CS%double_diffuse) then  ! extra diffusivity for passive tracers
 
@@ -2748,14 +3023,18 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       eatr(i,j,k) = ea(i,j,k) + add_ent
     enddo ; enddo ; enddo
 
+    !$omp target enter data map(to: hold, eatr, ebtr)
     call call_tracer_column_fns(hold, h, eatr, ebtr, fluxes, BLD, dt, G, GV, US, tv, &
                                 CS%optics, CS%tracer_flow_CSp, CS%debug, &
                                 KPP_CSp=CS%KPP_CSp, nonLocalTrans=KPP_NLTscalar, h_BL=visc%h_ML)
+    !$omp target exit data map(delete: hold, eatr, ebtr)
 
   else
+    !$omp target enter data map(to: hold, ea, eb)
     call call_tracer_column_fns(hold, h, ea, eb, fluxes, BLD, dt, G, GV, US, tv, &
                                 CS%optics, CS%tracer_flow_CSp, CS%debug, &
                                 KPP_CSp=CS%KPP_CSp, nonLocalTrans=KPP_NLTscalar, h_BL=visc%h_ML)
+    !$omp target exit data map(delete: hold, ea, eb)
 
   endif  ! (CS%mix_boundary_tracers)
 
@@ -2959,7 +3238,92 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
 
   if (showCallTree) call callTree_leave("layered_diabatic()")
 
+  !$omp target exit data map(delete: Kd_lay)
+
 end subroutine layered_diabatic
+
+!> Map onto the device the forcing fields that extractFluxes_3d reads or writes, each under the same
+!! test that gates its use, because an unassociated pointer component can not be mapped.
+!! extractFluxes_3d does no transfers of these itself, so any region of code that calls it with its
+!! loop on the device must be bracketed by this routine and extract_fluxes_exit_data, with a call
+!! to extract_fluxes_update_host in between if the host needs the fields that it writes.
+!! tv and tv%TempxPmE are not mapped here, because the callers already map them for other reasons.
+subroutine extract_fluxes_enter_data(fluxes)
+  type(forcing), intent(in) :: fluxes !< Structure containing pointers to the forcing fields
+
+  !$omp target enter data map(to: fluxes, fluxes%sw, fluxes%lw, fluxes%latent, fluxes%sens, &
+  !$omp                           fluxes%evap, fluxes%lprec, fluxes%fprec, fluxes%vprec)
+  !$omp target enter data map(to: fluxes%frac_shelf_h) if(associated(fluxes%frac_shelf_h))
+  !$omp target enter data map(to: fluxes%lrunoff) if(associated(fluxes%lrunoff))
+  !$omp target enter data map(to: fluxes%frunoff) if(associated(fluxes%frunoff))
+  !$omp target enter data map(to: fluxes%lrunoff_glc) if(associated(fluxes%lrunoff_glc))
+  !$omp target enter data map(to: fluxes%frunoff_glc) if(associated(fluxes%frunoff_glc))
+  !$omp target enter data map(to: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target enter data map(to: fluxes%seaice_melt_heat) if(associated(fluxes%seaice_melt_heat))
+  !$omp target enter data map(to: fluxes%salt_flux) if(associated(fluxes%salt_flux))
+  !$omp target enter data map(to: fluxes%heat_added) if(associated(fluxes%heat_added))
+  !$omp target enter data map(to: fluxes%heat_content_evap) if(associated(fluxes%heat_content_evap))
+  !$omp target enter data map(to: fluxes%heat_content_massin) if(associated(fluxes%heat_content_massin))
+  !$omp target enter data map(to: fluxes%heat_content_massout) if(associated(fluxes%heat_content_massout))
+  !$omp target enter data map(to: fluxes%heat_content_lprec) if(associated(fluxes%heat_content_lprec))
+  !$omp target enter data map(to: fluxes%heat_content_fprec) if(associated(fluxes%heat_content_fprec))
+  !$omp target enter data map(to: fluxes%heat_content_vprec) if(associated(fluxes%heat_content_vprec))
+  !$omp target enter data map(to: fluxes%heat_content_cond) if(associated(fluxes%heat_content_cond))
+  !$omp target enter data map(to: fluxes%heat_content_lrunoff) if(associated(fluxes%heat_content_lrunoff))
+  !$omp target enter data map(to: fluxes%heat_content_lrunoff_glc) if(associated(fluxes%heat_content_lrunoff_glc))
+  !$omp target enter data map(to: fluxes%heat_content_frunoff) if(associated(fluxes%heat_content_frunoff))
+  !$omp target enter data map(to: fluxes%heat_content_frunoff_glc) if(associated(fluxes%heat_content_frunoff_glc))
+
+end subroutine extract_fluxes_enter_data
+
+!> Copy back to the host the forcing fields that extractFluxes_3d writes on the device.  These are
+!! all of the heat content fields, but not tv%TempxPmE, which is not mapped by
+!! extract_fluxes_enter_data.
+subroutine extract_fluxes_update_host(fluxes)
+  type(forcing), intent(in) :: fluxes !< Structure containing pointers to the forcing fields
+
+  !$omp target update from(fluxes%heat_content_massin) if(associated(fluxes%heat_content_massin))
+  !$omp target update from(fluxes%heat_content_massout) if(associated(fluxes%heat_content_massout))
+  !$omp target update from(fluxes%heat_content_lprec) if(associated(fluxes%heat_content_lprec))
+  !$omp target update from(fluxes%heat_content_fprec) if(associated(fluxes%heat_content_fprec))
+  !$omp target update from(fluxes%heat_content_vprec) if(associated(fluxes%heat_content_vprec))
+  !$omp target update from(fluxes%heat_content_cond) if(associated(fluxes%heat_content_cond))
+  !$omp target update from(fluxes%heat_content_lrunoff) if(associated(fluxes%heat_content_lrunoff))
+  !$omp target update from(fluxes%heat_content_lrunoff_glc) if(associated(fluxes%heat_content_lrunoff_glc))
+  !$omp target update from(fluxes%heat_content_frunoff) if(associated(fluxes%heat_content_frunoff))
+  !$omp target update from(fluxes%heat_content_frunoff_glc) if(associated(fluxes%heat_content_frunoff_glc))
+
+end subroutine extract_fluxes_update_host
+
+!> Release the forcing fields that extract_fluxes_enter_data mapped, in the reverse of the order in
+!! which they were mapped.  Nothing is copied back here.
+subroutine extract_fluxes_exit_data(fluxes)
+  type(forcing), intent(in) :: fluxes !< Structure containing pointers to the forcing fields
+
+  !$omp target exit data map(release: fluxes%heat_content_frunoff_glc) if(associated(fluxes%heat_content_frunoff_glc))
+  !$omp target exit data map(release: fluxes%heat_content_frunoff) if(associated(fluxes%heat_content_frunoff))
+  !$omp target exit data map(release: fluxes%heat_content_lrunoff_glc) if(associated(fluxes%heat_content_lrunoff_glc))
+  !$omp target exit data map(release: fluxes%heat_content_lrunoff) if(associated(fluxes%heat_content_lrunoff))
+  !$omp target exit data map(release: fluxes%heat_content_cond) if(associated(fluxes%heat_content_cond))
+  !$omp target exit data map(release: fluxes%heat_content_vprec) if(associated(fluxes%heat_content_vprec))
+  !$omp target exit data map(release: fluxes%heat_content_fprec) if(associated(fluxes%heat_content_fprec))
+  !$omp target exit data map(release: fluxes%heat_content_lprec) if(associated(fluxes%heat_content_lprec))
+  !$omp target exit data map(release: fluxes%heat_content_massout) if(associated(fluxes%heat_content_massout))
+  !$omp target exit data map(release: fluxes%heat_content_massin) if(associated(fluxes%heat_content_massin))
+  !$omp target exit data map(release: fluxes%heat_content_evap) if(associated(fluxes%heat_content_evap))
+  !$omp target exit data map(release: fluxes%heat_added) if(associated(fluxes%heat_added))
+  !$omp target exit data map(release: fluxes%salt_flux) if(associated(fluxes%salt_flux))
+  !$omp target exit data map(release: fluxes%seaice_melt_heat) if(associated(fluxes%seaice_melt_heat))
+  !$omp target exit data map(release: fluxes%seaice_melt) if(associated(fluxes%seaice_melt))
+  !$omp target exit data map(release: fluxes%frunoff_glc) if(associated(fluxes%frunoff_glc))
+  !$omp target exit data map(release: fluxes%lrunoff_glc) if(associated(fluxes%lrunoff_glc))
+  !$omp target exit data map(release: fluxes%frunoff) if(associated(fluxes%frunoff))
+  !$omp target exit data map(release: fluxes%lrunoff) if(associated(fluxes%lrunoff))
+  !$omp target exit data map(release: fluxes%frac_shelf_h) if(associated(fluxes%frac_shelf_h))
+  !$omp target exit data map(release: fluxes%vprec, fluxes%fprec, fluxes%lprec, fluxes%evap, &
+  !$omp                               fluxes%sens, fluxes%latent, fluxes%lw, fluxes%sw, fluxes)
+
+end subroutine extract_fluxes_exit_data
 
 !> Returns pointers or values of members within the diabatic_CS type. For extensibility,
 !! each returned argument is an optional argument
@@ -3008,11 +3372,25 @@ subroutine adiabatic(h, tv, fluxes, dt, G, GV, US, CS)
   type(diabatic_CS),       pointer       :: CS     !< module control structure
 
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: zeros  ! An array of zeros with units of [H ~> m or kg m-2]
+  integer :: i, j, k, nz
 
-  zeros(:,:,:) = 0.0
+  nz = GV%ke
 
+  !$omp target enter data map(alloc: zeros)
+
+  ! The tracer packages read zeros as ea and eb on the device, so it is zeroed there.
+  do concurrent (k=1:nz, j=G%jsd:G%jed, i=G%isd:G%ied)
+    zeros(i,j,k) = 0.0
+  enddo
+
+  ! adiabatic is not ported yet, so copy back the mixed layer depth (zeros(:,:,1)) that the host tracer code reads.
+  !$omp target update from(zeros(:,:,1))
+
+  ! h is current only on the device here.  Tracer packages that read h_new on the host
+  ! need an update from(h) first.
   call call_tracer_column_fns(h, h, zeros, zeros, fluxes, zeros(:,:,1), dt, G, GV, US, tv, &
                               CS%optics, CS%tracer_flow_CSp, CS%debug)
+  !$omp target exit data map(delete: zeros)
 
 end subroutine adiabatic
 
@@ -3341,6 +3719,12 @@ subroutine diabatic_driver_init(Time, G, GV, US, param_file, useALEalgorithm, di
   character(len=40)  :: mdl = "MOM_diabatic_driver" ! This module's name.
   character(len=48)  :: thickness_units
   character(len=20)  :: brine_plume_mld_def
+  integer, parameter :: default_MLD_niblock = 0 ! Default i block size for the MLD diagnostics [nondim].
+#ifdef __NVCOMPILER_OPENMP_GPU
+  integer, parameter :: default_MLD_njblock = 0 ! Default j block size for the MLD diagnostics [nondim].
+#else
+  integer, parameter :: default_MLD_njblock = 1 ! Default j block size for the MLD diagnostics [nondim].
+#endif
   logical :: physical_OBL_scheme, do_brine_plume
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB, nz, nbands
   isd  = G%isd  ; ied  = G%ied  ; jsd  = G%jsd  ; jed  = G%jed ; nz = GV%ke
@@ -3676,6 +4060,20 @@ subroutine diabatic_driver_init(Time, G, GV, US, param_file, useALEalgorithm, di
                  "The distance over which to calculate a diagnostic of the "//&
                  "stratification at the base of the mixed layer.", &
                  units='m', default=50.0, scale=US%m_to_Z)
+  call get_param(param_file, mdl, "DIAGNOSE_MLD_NIBLOCK", CS%MLD_niblock, &
+                 "The i-direction block size used to diagnose mixed layer depths from "//&
+                 "density differences. If 0, the full computational extent in i is used.", &
+                 default=default_MLD_niblock, layoutParam=.true.)
+  call get_param(param_file, mdl, "DIAGNOSE_MLD_NJBLOCK", CS%MLD_njblock, &
+                 "The j-direction block size used to diagnose mixed layer depths from "//&
+                 "density differences. If 0, the full computational extent in j is used.", &
+                 default=default_MLD_njblock, layoutParam=.true.)
+  if (CS%MLD_niblock < 0) &
+    call MOM_error(FATAL, "DIAGNOSE_MLD_NIBLOCK must be nonnegative; "//&
+                          "use 0 to select the full computational extent in i.")
+  if (CS%MLD_njblock < 0) &
+    call MOM_error(FATAL, "DIAGNOSE_MLD_NJBLOCK must be nonnegative; "//&
+                          "use 0 to select the full computational extent in j.")
 
   ! diagnostics for values prior to diabatic and prior to ALE
   CS%id_u_predia = register_diag_field('ocean_model', 'u_predia', diag%axesCuL, Time, &

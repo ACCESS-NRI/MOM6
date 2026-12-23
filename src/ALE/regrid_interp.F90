@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Vertical interpolation for regridding
 module regrid_interp
@@ -9,6 +10,7 @@ use MOM_error_handler, only : MOM_error, FATAL
 use MOM_string_functions, only : uppercase
 
 use regrid_edge_values, only : edge_values_explicit_h2, edge_values_explicit_h4
+use regrid_edge_values, only : edge_values_explicit_h2_block, edge_values_explicit_h4_block
 use regrid_edge_values, only : edge_values_explicit_h4cw
 use regrid_edge_values, only : edge_values_implicit_h4, edge_values_implicit_h6
 use regrid_edge_values, only : edge_slopes_implicit_h3, edge_slopes_implicit_h5
@@ -16,9 +18,11 @@ use regrid_edge_values, only : edge_slopes_implicit_h3, edge_slopes_implicit_h5
 use PLM_functions, only : PLM_reconstruction, PLM_boundary_extrapolation
 use PPM_functions, only : PPM_reconstruction, PPM_boundary_extrapolation
 use PPM_functions, only : PPM_monotonicity
+use PPM_functions, only : PPM_reconstruction_block
 use PQM_functions, only : PQM_reconstruction, PQM_boundary_extrapolation_v1
 
 use P1M_functions, only : P1M_interpolation, P1M_boundary_extrapolation
+use P1M_functions, only : P1M_interpolation_block
 use P3M_functions, only : P3M_interpolation, P3M_boundary_extrapolation
 
 implicit none ; private
@@ -40,6 +44,7 @@ type, public :: interp_CS_type ; private
 end type interp_CS_type
 
 public regridding_set_ppolys, build_and_interpolate_grid
+public build_and_interpolate_grid_block
 public set_interp_scheme, set_interp_extrap, set_interp_answer_date
 
 ! List of interpolation schemes
@@ -358,6 +363,370 @@ subroutine build_and_interpolate_grid(CS, densities, n0, h0, x0, target_values, 
   call interpolate_grid(n0, h0, x0, ppoly0_E, ppoly0_C, target_values, degree, &
        n1, h1, x1, answer_date=CS%answer_date)
 end subroutine build_and_interpolate_grid
+
+!> Returns true if the block routines support the interpolation settings in CS.
+!! build_and_interpolate_grid_block works on the host, one column at a time, with the other settings.
+logical function interp_block_supported(CS)
+  type(interp_CS_type), intent(in) :: CS !< A control structure for regrid_interp
+
+  interp_block_supported = .not.CS%boundary_extrapolation .and. &
+      ((CS%interpolation_scheme == INTERPOLATION_P1M_H2) .or. &
+       ((CS%interpolation_scheme == INTERPOLATION_PPM_H4) .and. (CS%answer_date >= 20190101)))
+
+end function interp_block_supported
+
+!> Build grids by interpolating for target values in a block of columns that each have their own
+!! number of source cells, as in build_and_interpolate_grid.
+subroutine build_and_interpolate_grid_block(CS, nib, njb, iie, jje, do_ij, nk, n0, n0max, densities, &
+                                            h0, x0, target_values, n1, h1, x1, h_neglect, h_neglect_edge, &
+                                            not_found)
+  type(interp_CS_type), intent(in)    :: CS   !< A control structure for regrid_interp
+  integer,              intent(in)    :: nib  !< The first dimension of the block arrays
+  integer,              intent(in)    :: njb  !< The second dimension of the block arrays
+  integer,              intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer,              intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical,              intent(in)    :: do_ij(nib,njb)       !< True for the columns to work on
+  integer,              intent(in)    :: nk                   !< The third dimension of the source arrays
+  integer,              intent(in)    :: n0(nib,njb)          !< The number of source cells in each
+                                                              !! column, between 2 and nk
+  integer,              intent(in)    :: n0max                !< The largest n0 of the columns being worked on
+  real,                 intent(in)    :: densities(nib,njb,nk) !< Input cell densities [R ~> kg m-3]
+  real,                 intent(in)    :: h0(nib,njb,nk)       !< Initial cell widths usually in
+                                                              !! [H ~> m or kg m-2] or [Z ~> m]
+  real,                 intent(in)    :: x0(nib,njb,nk+1)     !< Source interface positions
+                                                              !! [H ~> m or kg m-2] or [Z ~> m]
+  integer,              intent(in)    :: n1                   !< The number of cells on the output grids
+  real,                 intent(in)    :: target_values(n1+1)  !< Target values of interfaces [R ~> kg m-3]
+  real,                 intent(inout) :: h1(nib,njb,n1)       !< Output cell widths
+                                                              !! [H ~> m or kg m-2] or [Z ~> m]
+  real,                 intent(inout) :: x1(nib,njb,n1+1)     !< Target interface positions
+                                                              !! [H ~> m or kg m-2] or [Z ~> m]
+  real,                 intent(in)    :: h_neglect !< A negligibly small width for the
+                                           !! purpose of cell reconstructions in the same
+                                           !! units as h0 [H ~> m or kg m-2] or [Z ~> m].
+  real,       optional, intent(in)    :: h_neglect_edge !< A negligibly small width for the
+                                           !! purpose of edge value calculations in the same
+                                           !! units as h0 [H ~> m or kg m-2] or [Z ~> m]
+  logical,              intent(out)   :: not_found !< True if a target value could not be found in a column,
+                                           !! the error that get_polynomial_coordinate reports
+
+  integer, parameter :: nc = DEGREE_2 + 1 ! The number of polynomial coefficients for the supported schemes
+  real :: ppoly0_E(nib,njb,nk,2)  ! Polynomial edge values [R ~> kg m-3]
+  real :: ppoly0_C(nib,njb,nk,nc) ! Polynomial interpolant coeficients on the local 0-1 grid [R ~> kg m-3]
+  integer :: degree(nib,njb)      ! The degree of the polynomials in each column
+  integer :: ii, jj, n
+
+  if (.not.interp_block_supported(CS)) then
+    not_found = .false. ! get_polynomial_coordinate reports this error itself.
+    !$omp target update from(do_ij, n0, densities, h0, x0)
+    do jj=1,jje ; do ii=1,iie ; if (do_ij(ii,jj)) then
+      n = n0(ii,jj)
+      call build_and_interpolate_grid(CS, densities(ii,jj,1:n), n, h0(ii,jj,1:n), x0(ii,jj,1:n+1), &
+                                      target_values, n1, h1(ii,jj,:), x1(ii,jj,:), h_neglect, h_neglect_edge)
+    endif ; enddo ; enddo
+    !$omp target update to(h1, x1)
+    return
+  endif
+
+  !$omp target enter data map(alloc: ppoly0_E, ppoly0_C, degree)
+
+  call regridding_set_ppolys_block(CS, nib, njb, iie, jje, do_ij, nk, n0, n0max, densities, h0, &
+                                   ppoly0_E, nc, ppoly0_C, degree, h_neglect, h_neglect_edge)
+  call interpolate_grid_block(nib, njb, iie, jje, do_ij, nk, n0, h0, x0, ppoly0_E, nc, ppoly0_C, &
+                              n1, target_values, degree, h1, x1, CS%answer_date, not_found)
+
+  !$omp target exit data map(release: ppoly0_E, ppoly0_C, degree)
+
+end subroutine build_and_interpolate_grid_block
+
+!> Builds interpolated profiles for the densities within each grid cell for a block of columns
+!! that each have their own number of cells, as in regridding_set_ppolys, for the schemes that
+!! interp_block_supported accepts.
+subroutine regridding_set_ppolys_block(CS, nib, njb, iie, jje, do_ij, nk, n0, n0max, densities, h0, &
+                                       ppoly0_E, nc, ppoly0_coefs, degree, h_neglect, h_neglect_edge)
+  type(interp_CS_type), intent(in)    :: CS   !< Interpolation control structure
+  integer,              intent(in)    :: nib  !< The first dimension of the block arrays
+  integer,              intent(in)    :: njb  !< The second dimension of the block arrays
+  integer,              intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer,              intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical,              intent(in)    :: do_ij(nib,njb)        !< True for the columns to work on
+  integer,              intent(in)    :: nk                    !< The third dimension of the arrays
+  integer,              intent(in)    :: n0(nib,njb)           !< Number of cells in each column
+  integer,              intent(in)    :: n0max                 !< The largest n0 of the columns being worked on
+  real,                 intent(in)    :: densities(nib,njb,nk) !< Actual cell densities [A]
+  real,                 intent(in)    :: h0(nib,njb,nk)        !< cell widths on source grid [H]
+  real,                 intent(inout) :: ppoly0_E(nib,njb,nk,2) !< Edge value of polynomial [A]
+  integer,              intent(in)    :: nc                    !< The number of polynomial coefficients
+  real,                 intent(inout) :: ppoly0_coefs(nib,njb,nk,nc) !< Coefficients of polynomial [A]
+  integer,              intent(inout) :: degree(nib,njb)       !< The degree of the polynomials
+  real,                 intent(in)    :: h_neglect !< A negligibly small width for the
+                                             !! purpose of cell reconstructions [H]
+                                             !! in the same units as h0.
+  real,       optional, intent(in)    :: h_neglect_edge !< A negligibly small width
+                                             !! for the purpose of edge value calculations [H]
+                                             !! in the same units as h0.
+  ! Local variables
+  logical :: do_h4(nib,njb) ! True for the columns with enough cells for the fourth order edge values
+  logical :: do_h2(nib,njb) ! True for the columns that use second order edge values instead
+  real :: h_neg_edge  ! A negligibly small width for the purpose of edge value
+                      ! calculations in the same units as h0 [H]
+  integer :: ii, jj, k, m
+
+  h_neg_edge = h_neglect ; if (present(h_neglect_edge)) h_neg_edge = h_neglect_edge
+
+  ! Reset piecewise polynomials
+  do concurrent (k=1:nk, jj=1:jje, ii=1:iie)
+    ppoly0_E(ii,jj,k,1) = 0.0
+    ppoly0_E(ii,jj,k,2) = 0.0
+  enddo
+  do concurrent (m=1:nc, k=1:nk, jj=1:jje, ii=1:iie)
+    ppoly0_coefs(ii,jj,k,m) = 0.0
+  enddo
+
+  ! Compute the interpolated profile of the density field and build grid
+  select case (CS%interpolation_scheme)
+
+    case ( INTERPOLATION_P1M_H2 )
+      do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+        degree(ii,jj) = DEGREE_1
+      enddo
+      call edge_values_explicit_h2_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h0, densities, ppoly0_E)
+      call P1M_interpolation_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h0, densities, ppoly0_E, &
+                                   nc, ppoly0_coefs, h_neglect, answer_date=CS%answer_date)
+
+    case ( INTERPOLATION_PPM_H4 )
+      !$omp target enter data map(alloc: do_h4, do_h2)
+      do concurrent (jj=1:jje, ii=1:iie)
+        do_h4(ii,jj) = do_ij(ii,jj) .and. (n0(ii,jj) >= 4)
+        do_h2(ii,jj) = do_ij(ii,jj) .and. (n0(ii,jj) < 4)
+        if (do_h4(ii,jj)) degree(ii,jj) = DEGREE_2
+        if (do_h2(ii,jj)) degree(ii,jj) = DEGREE_1
+      enddo
+      call edge_values_explicit_h4_block(nib, njb, iie, jje, do_h4, nk, n0, n0max, h0, densities, ppoly0_E, &
+                                         h_neg_edge)
+      call PPM_reconstruction_block(nib, njb, iie, jje, do_h4, nk, n0, n0max, h0, densities, ppoly0_E, &
+                                    nc, ppoly0_coefs, h_neglect, answer_date=CS%answer_date)
+      ! The columns in do_h2 have at most 3 cells.
+      call edge_values_explicit_h2_block(nib, njb, iie, jje, do_h2, nk, n0, min(n0max,3), h0, densities, ppoly0_E)
+      call P1M_interpolation_block(nib, njb, iie, jje, do_h2, nk, n0, min(n0max,3), h0, densities, ppoly0_E, &
+                                   nc, ppoly0_coefs, h_neglect, answer_date=CS%answer_date)
+      !$omp target exit data map(release: do_h4, do_h2)
+
+  end select
+
+end subroutine regridding_set_ppolys_block
+
+!> Given target values, find the new grids for a block of columns that each have their own number
+!! of source cells and polynomial degree, as in interpolate_grid and get_polynomial_coordinate.
+!! The polynomials must be at most quadratic.
+subroutine interpolate_grid_block(nib, njb, iie, jje, do_ij, nk, n0, h0, x0, ppoly0_E, nc, ppoly0_coefs, &
+                                  n1, target_values, degree, h1, x1, answer_date, not_found)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)              !< True for the columns to work on
+  integer, intent(in)    :: nk                          !< The third dimension of the source arrays
+  integer, intent(in)    :: n0(nib,njb)                 !< Number of source cells in each column
+  real,    intent(in)    :: h0(nib,njb,nk)              !< Thicknesses of source grid cells [H]
+  real,    intent(in)    :: x0(nib,njb,nk+1)            !< Source interface positions [H]
+  real,    intent(in)    :: ppoly0_E(nib,njb,nk,2)      !< Edge values of interpolating polynomials [A]
+  integer, intent(in)    :: nc                          !< The number of polynomial coefficients, at least 3
+  real,    intent(in)    :: ppoly0_coefs(nib,njb,nk,nc) !< Coefficients of interpolating polynomials [A]
+  integer, intent(in)    :: n1                          !< Number of cells on the target grids
+  real,    intent(in)    :: target_values(n1+1)         !< Target values of interfaces [A]
+  integer, intent(in)    :: degree(nib,njb)             !< Degree of the interpolating polynomials, 1 or 2
+  real,    intent(inout) :: h1(nib,njb,n1)              !< Thicknesses of target grid cells [H]
+  real,    intent(inout) :: x1(nib,njb,n1+1)            !< Target interface positions [H]
+  integer, intent(in)    :: answer_date                 !< The vintage of the expressions to use
+  logical, intent(out)   :: not_found !< True if a target value could not be found in a column
+
+  ! Local variables
+  integer :: k_fnd(nib,njb,n1+1) ! The index of the cell with each target value, or 0 if the target
+                                 ! position has been set, or -1 if it could not be found
+  real    :: E_max(nib,njb,nk) ! The largest edge value in this cell and the cells above it [A]
+  real    :: E_min(nib,njb,nk) ! The smallest lower edge value in this cell and the cells below it,
+                               ! excluding the last cell [A]
+  real    :: t           ! current interface target density [A]
+  real    :: xi0         ! normalized target coordinate [nondim]
+  real    :: a1, a2, a3, a4, a5 ! polynomial coefficients [A]
+  real    :: numerator   ! The numerator of an expression [A]
+  real    :: denominator ! The denominator of an expression [A]
+  real    :: delta       ! Newton-Raphson increment [nondim]
+  real    :: eps         ! offset used to get away from boundaries [nondim]
+  real    :: grad        ! gradient during N-R iterations [A]
+  logical :: use_2018_answers  ! If true use older, less accurate expressions.
+  logical :: done        ! True once the target position is set
+  integer :: N, kc, kf, kl, kh, iter, ii, jj, k
+
+  eps = NR_OFFSET
+  use_2018_answers = (answer_date < 20190101)
+  not_found = .false.
+
+  !$omp target enter data map(alloc: k_fnd, E_max, E_min)
+
+  ! These bound the range of cells that has to be searched for each target value.
+  do concurrent (jj=1:jje)
+    do concurrent (ii=1:iie)
+      E_max(ii,jj,1) = max(ppoly0_E(ii,jj,1,1), ppoly0_E(ii,jj,1,2))
+      E_min(ii,jj,nk) = huge(eps)
+    enddo
+    do k=2,nk ; do concurrent (ii=1:iie)
+      E_max(ii,jj,k) = max(E_max(ii,jj,k-1), max(ppoly0_E(ii,jj,k,1), ppoly0_E(ii,jj,k,2)))
+    enddo ; enddo
+    do k=nk-1,1,-1 ; do concurrent (ii=1:iie)
+      if (k < n0(ii,jj)) then
+        E_min(ii,jj,k) = min(E_min(ii,jj,k+1), ppoly0_E(ii,jj,k,2))
+      else
+        E_min(ii,jj,k) = huge(eps)
+      endif
+    enddo ; enddo
+  enddo
+
+  ! Make sure boundary coordinates of new grid coincide with boundary
+  ! coordinates of previous grid
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    x1(ii,jj,1) = x0(ii,jj,1)
+    x1(ii,jj,n1+1) = x0(ii,jj,n0(ii,jj)+1)
+  enddo
+
+  ! Find the cells that contain the interior target values, or set the target positions that are at
+  ! interfaces, as get_polynomial_coordinate does before its Newton-Raphson iterations.
+  if (n1 > 1) then ; do concurrent (k=2:n1, jj=1:jje, ii=1:iie, do_ij(ii,jj)) &
+      DO_LOCALITY(local(N, t, done, kc, kf, kl, kh) reduce(.or.:not_found))
+    N = n0(ii,jj)
+    t = target_values(k)
+    kf = 0
+    done = .false.
+
+    ! If the target value is outside the range of all values, we
+    ! force the target coordinate to be equal to the lowest or
+    ! largest value, depending on which bound is overtaken
+    if ( t <= ppoly0_E(ii,jj,1,1) ) then
+      x1(ii,jj,k) = x0(ii,jj,1)
+      done = .true.
+    endif
+
+    ! Find the first cell with an edge value that is not below the target value (or the last cell),
+    ! because no cell or interface above it can contain the target value.
+    kl = 0 ; kh = N
+    do while (kh - kl > 1)
+      kc = (kl + kh) / 2
+      if (E_max(ii,jj,kc) < t) then ; kl = kc ; else ; kh = kc ; endif
+    enddo
+
+    ! Since discontinuous edge values are allowed, we check whether the target
+    ! value lies between two discontinuous edge values at interior interfaces
+    if (.not.done) then
+      do kc = max(kh,2),N
+        if (t < E_min(ii,jj,kc-1)) exit ! None of the remaining interfaces can contain the target value.
+        if ( ( t >= ppoly0_E(ii,jj,kc-1,2) ) .AND. ( t <= ppoly0_E(ii,jj,kc,1) ) ) then
+          x1(ii,jj,k) = x0(ii,jj,kc)
+          done = .true.
+          exit
+        endif
+      enddo
+    endif
+
+    ! If the target value is outside the range of all values, we
+    ! force the target coordinate to be equal to the lowest or
+    ! largest value, depending on which bound is overtaken
+    if (.not.done) then
+      if ( t >= ppoly0_E(ii,jj,N,2) ) then
+        x1(ii,jj,k) = x0(ii,jj,N+1)
+        done = .true.
+      endif
+    endif
+
+    ! The target value is bounded and does not lie between discontinuous, monotonic edge values,
+    ! so find the cell that contains it.
+    if (.not.done) then
+      kf = -1
+      do kc = kh,N
+        if ( ( t > ppoly0_E(ii,jj,kc,1) ) .AND. ( t < ppoly0_E(ii,jj,kc,2) ) ) then
+          kf = kc
+          exit
+        endif
+      enddo
+      if (kf == -1) then
+        not_found = .true.
+        x1(ii,jj,k) = x0(ii,jj,1)
+      endif
+    endif
+    k_fnd(ii,jj,k) = kf
+  enddo ; endif
+
+  ! Newton-Raphson iterations in the cells that contain the target values
+  if (n1 > 1) then ; do concurrent (k=2:n1, jj=1:jje, ii=1:iie, do_ij(ii,jj) .and. (k_fnd(ii,jj,k) > 0)) &
+      DO_LOCALITY(local(t, kf, a1, a2, a3, a4, a5, xi0, numerator, denominator, delta, grad, iter))
+    t = target_values(k)
+    kf = k_fnd(ii,jj,k)
+
+    ! Copy the polynomial coefficients of the found cell, with zeros for the higher degrees
+    a1 = ppoly0_coefs(ii,jj,kf,1)
+    a2 = ppoly0_coefs(ii,jj,kf,2)
+    a3 = 0.0 ; if (degree(ii,jj) >= 2) a3 = ppoly0_coefs(ii,jj,kf,3)
+    a4 = 0.0
+    a5 = 0.0
+
+    ! Guess the middle of the cell to start Newton-Raphson iterations
+    xi0 = 0.5
+
+    ! Newton-Raphson iterations
+    do iter = 1,NR_ITERATIONS
+
+      if (use_2018_answers) then
+        numerator = a1 + a2*xi0 + a3*xi0*xi0 + a4*xi0*xi0*xi0 + &
+                    a5*xi0*xi0*xi0*xi0 - t
+        denominator = a2 + 2*a3*xi0 + 3*a4*xi0*xi0 + 4*a5*xi0*xi0*xi0
+      else  ! These expressions are mathematicaly equivalent but more accurate.
+        numerator = (a1 - t) + xi0*(a2 + xi0*(a3 + xi0*(a4 + a5*xi0)))
+        denominator = a2 + xi0*(2.*a3 + xi0*(3.*a4 + 4.*a5*xi0))
+      endif
+
+      delta = -numerator / denominator
+
+      xi0 = xi0 + delta
+
+      ! Check whether new estimate is out of bounds. If the new estimate is
+      ! indeed out of bounds, we manually set it to be equal to the overtaken
+      ! bound with a small offset towards the interior when the gradient of
+      ! the function at the boundary is zero (in which case, the Newton-Raphson
+      ! algorithm does not converge).
+      if ( xi0 < 0.0 ) then
+        xi0 = 0.0
+        grad = a2
+        if ( grad == 0.0 ) xi0 = xi0 + eps
+      endif
+
+      if ( xi0 > 1.0 ) then
+        xi0 = 1.0
+        if (use_2018_answers) then
+          grad = a2 + 2*a3 + 3*a4 + 4*a5
+        else  ! These expressions are mathematicaly equivalent but more accurate.
+          grad = a2 + (2.*a3 + (3.*a4 + 4.*a5))
+        endif
+        if ( grad == 0.0 ) xi0 = xi0 - eps
+      endif
+
+      ! break if converged or too many iterations taken
+      if ( abs(delta) < NR_TOLERANCE ) exit
+    enddo ! end Newton-Raphson iterations
+
+    x1(ii,jj,k) = x0(ii,jj,kf) + xi0 * h0(ii,jj,kf)
+  enddo ; endif
+
+  do concurrent (k=1:n1, jj=1:jje, ii=1:iie)
+    if (do_ij(ii,jj)) then
+      h1(ii,jj,k) = x1(ii,jj,k+1) - x1(ii,jj,k)
+    else
+      h1(ii,jj,k) = 0.0
+    endif
+  enddo
+
+  !$omp target exit data map(release: k_fnd, E_max, E_min)
+
+end subroutine interpolate_grid_block
 
 !> Given a target value, find corresponding coordinate for given polynomial
 !!

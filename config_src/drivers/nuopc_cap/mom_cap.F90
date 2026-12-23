@@ -2369,6 +2369,7 @@ subroutine ocean_model_finalize(gcomp, rc)
   ! local variables
   type (ocean_public_type),      pointer :: ocean_public
   type (ocean_state_type),       pointer :: ocean_state
+  type(ice_ocean_boundary_type), pointer :: Ice_ocean_boundary
   type(ocean_internalstate_wrapper)      :: ocean_internalstate
   type(TIME_TYPE)                        :: Time
   type(ESMF_Clock)                       :: clock
@@ -2392,6 +2393,7 @@ subroutine ocean_model_finalize(gcomp, rc)
 
   ocean_public => ocean_internalstate%ptr%ocean_public_type_ptr
   ocean_state  => ocean_internalstate%ptr%ocean_state_type_ptr
+  Ice_ocean_boundary => ocean_internalstate%ptr%ice_ocean_boundary_type_ptr
 
   call NUOPC_ModelGet(gcomp, modelClock=clock, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -2409,7 +2411,8 @@ subroutine ocean_model_finalize(gcomp, rc)
   if (write_restart) call ESMF_LogWrite("No Restart Alarm, writing restart at Finalize ", &
                           ESMF_LOGMSG_INFO)
 
-  call ocean_model_end(ocean_public, ocean_State, Time, write_restart=write_restart)
+  call ocean_model_end(ocean_public, ocean_State, Time, write_restart=write_restart, &
+                       Ice_ocean_boundary=Ice_ocean_boundary)
 
   call field_manager_end()
 

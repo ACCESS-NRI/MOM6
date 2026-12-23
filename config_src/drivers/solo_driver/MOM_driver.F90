@@ -30,6 +30,7 @@ program MOM6
   use MOM_cpu_clock,       only : CLOCK_COMPONENT
   use MOM_data_override,   only : data_override_init
   use MOM_diag_mediator,   only : diag_mediator_end, diag_ctrl, diag_mediator_close_registration
+  use MOM_diag_mediator,   only : MOM_diag_send_complete
   use MOM_diag_manager_infra, only : diag_manager_set_time_end_infra
   use MOM,                 only : initialize_MOM, step_MOM, MOM_control_struct, MOM_end
   use MOM,                 only : extract_surface_state, finish_MOM_initialization
@@ -279,6 +280,7 @@ program MOM6
 
   ! Call initialize MOM with an optional Ice Shelf CS which, if present triggers
   ! initialization of ice shelf parameters and arrays.
+  !$omp target enter data map(alloc: MOM_CSp)
   if (segment_start_time_set) then
     ! In this case, the segment starts at a time fixed by ocean_solo.res
     Time = segment_start_time
@@ -315,6 +317,18 @@ program MOM6
   call callTree_waypoint("done initialize_MOM")
 
   call extract_surface_state(MOM_CSp, sfc_state)
+  ! needed to feed adjust_ice_sheet_frazil, set_forcing, shelf_calc_flux
+  !$omp target update if(allocated(sfc_state%Hml)) from(sfc_state%Hml)
+  !$omp target update if(allocated(sfc_state%u)) from(sfc_state%u)
+  !$omp target update if(allocated(sfc_state%v)) from(sfc_state%v)
+  !$omp target update if(allocated(sfc_state%SSS)) from(sfc_state%SSS)
+  !$omp target update if(allocated(sfc_state%SST)) from(sfc_state%SST)
+  !$omp target update if(allocated(sfc_state%sfc_density)) from(sfc_state%sfc_density)
+  !$omp target update if(allocated(sfc_state%frazil)) from(sfc_state%frazil)
+  !$omp target update if(allocated(sfc_state%ocean_mass)) from(sfc_state%ocean_mass)
+  !$omp target update if(allocated(sfc_state%taux_shelf)) from(sfc_state%taux_shelf)
+  !$omp target update if(allocated(sfc_state%tauy_shelf)) from(sfc_state%tauy_shelf)
+  !$omp target update if(allocated(sfc_state%fco2)) from(sfc_state%fco2)
 
   if (use_ice_shelf .and. allocated(sfc_state%frazil)) &
     call adjust_ice_sheet_frazil(sfc_state, fluxes, Ice_shelf_CSp)
@@ -569,6 +583,10 @@ program MOM6
       endif
     endif
 
+    ! Let the diag manager finish its reductions and write any output that is due, after all of the
+    ! diagnostics for this forcing step have been posted.  Only the modern diag manager uses this.
+    call MOM_diag_send_complete()
+
 !  See if it is time to write out a restart file - timestamped or not.
     if ((permit_incr_restart) .and. (fluxes%fluxes_used) .and. &
         (Time + (Time_step_ocean/2) > restart_time)) then
@@ -632,6 +650,7 @@ program MOM6
   call cpu_clock_end(termClock)
 
   call MOM_end(MOM_CSp)
+  !$omp target exit data map(delete: MOM_CSp)
 
   ! This closes out the infrastructure, including clocks, I/O and message passing communicators.
   call io_infra_end() ; call MOM_infra_end()
