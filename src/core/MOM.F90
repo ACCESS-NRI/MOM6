@@ -1621,8 +1621,8 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
 
   ! apply the submesoscale mixed layer restratification parameterization
   if (CS%mixedlayer_restrat) then
-    !$omp target update from(h, CS%uhtr, CS%vhtr)
     if (CS%debug) then
+      !$omp target update from(h, CS%uhtr, CS%vhtr)
       call hchksum(h,"Pre-mixedlayer_restrat h", G%HI, haloshift=1, unscale=GV%H_to_MKS)
       call uvchksum("Pre-mixedlayer_restrat uhtr", &
                     CS%uhtr, CS%vhtr, G%HI, haloshift=0, unscale=GV%H_to_MKS*US%L_to_m**2)
@@ -1640,9 +1640,13 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
                   CS%visc%sfc_buoy_flx, CS%VarMix, G, GV, US, CS%mixedlayer_restrat_CSp)
     endif
     call cpu_clock_end(id_clock_ml_restrat)
+    ! TODO: Use an offloaded pass_var once one exists, then drop these transfers and
+    ! pass state_on_device=.true. to the diag_update_remap_grids call below.
+    !$omp target update from(h)
     call pass_var(h, G%Domain, clock=id_clock_pass, halo=CS%dyn_h_stencil)
-    !$omp target update to(h, CS%uhtr, CS%vhtr)
+    !$omp target update to(h)
     if (CS%debug) then
+      !$omp target update from(CS%uhtr, CS%vhtr)
       call hchksum(h,"Post-mixedlayer_restrat h", G%HI, haloshift=1, unscale=GV%H_to_MKS)
       call uvchksum("Post-mixedlayer_restrat [uv]htr", &
                     CS%uhtr, CS%vhtr, G%HI, haloshift=0, unscale=GV%H_to_MKS*US%L_to_m**2)
@@ -1669,7 +1673,7 @@ subroutine step_MOM_dynamics(forces, p_surf_begin, p_surf_end, dt, dt_tr_adv, &
 
   if (CS%use_particles .and. CS%do_dynamics .and. CS%use_uh_particles .and. &
       CS%uh_particles_bug) then
-    !$omp target update to(h, CS%uhtr, CS%vhtr)
+    !$omp target update from(h, CS%uhtr, CS%vhtr)
     ! Run particles using thickness-weighted velocity
     call particles_run(CS%particles, Time_local, CS%uhtr, CS%vhtr, CS%h, &
                        CS%tv, CS%t_dyn_rel_adv, CS%use_uh_particles)

@@ -212,7 +212,9 @@ subroutine mixedlayer_restrat(h, uhtr, vhtr, tv, forces, dt, MLD, h_MLD, bflux, 
 
   if (GV%nkml>0) then
     ! Original form, written for the isopycnal model with a bulk mixed layer
+    !$omp target update from(h, uhtr, vhtr)
     call mixedlayer_restrat_BML(h, uhtr, vhtr, tv, forces, dt, G, GV, US, CS)
+    !$omp target update to(h, uhtr, vhtr)
   elseif (CS%use_Bodner) then
     ! Implementation of Bodner et al., 2023
     if (haveLam2) then
@@ -220,12 +222,11 @@ subroutine mixedlayer_restrat(h, uhtr, vhtr, tv, forces, dt, MLD, h_MLD, bflux, 
     else
       call mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, dt, MLD, h_MLD, bflux)
     endif
-    ! The Bodner scheme updates h, uhtr and vhtr on the device.  Refresh the host copies here,
-    ! since the caller runs the halo update on them and then pushes them back to the device.
-    !$omp target update from(h, uhtr, vhtr)
   else
     ! Implementation of Fox-Kemper et al., 2008, to work in general coordinates
+    !$omp target update from(h, uhtr, vhtr)
     call mixedlayer_restrat_OM4(h, uhtr, vhtr, tv, forces, dt, h_MLD, VarMix, G, GV, US, CS)
+    !$omp target update to(h, uhtr, vhtr)
   endif
 
 end subroutine mixedlayer_restrat
@@ -904,6 +905,7 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   integer :: istart, iend ! The first and last column of the tile being worked on [nondim]
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
   logical :: Lam2_available
+  !$ logical :: host_ustar ! True if the host code below reads U_star_2d
 
   is  = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
   Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB
@@ -1017,6 +1019,10 @@ subroutine mixedlayer_restrat_Bodner(CS, G, GV, US, h, uhtr, vhtr, tv, forces, d
   do concurrent (j=js-1:je+1, i=is-1:ie+1)
     CS%MLD_filtered_slow(i,j) = big_H(i,j)
   enddo
+
+  !$ host_ustar = (CS%answer_date < 20240201) .or. (CS%id_lfbod > 0)
+  !$ if (allocated(tv%SpV_avg) .and. .not.(GV%Boussinesq .or. GV%semi_Boussinesq)) host_ustar = .true.
+  !$omp target update from(U_star_2d) if(host_ustar)
 
   ! Estimate w'u' at h-points, with a floor to avoid division by zero later.
   !   All variants of this estimate are evaluated on the host: nvfortran computes the integer power
