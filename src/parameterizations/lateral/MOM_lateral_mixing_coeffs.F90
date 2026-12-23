@@ -424,30 +424,31 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
     enddo
   endif
 
-  !   Every branch of the chain below except Res_fn_power_visc == 2 runs on the host, so
+  !   Every branch of the chain below except Res_fn_power_visc == 2 or >= 100 runs on the host, so
   ! it needs cg1_q pulled back first and Res_fn_[hq] pushed back afterwards.
   !$omp target update from(cg1_q) &
-  !$omp&       if ((.not.(apply_u_OBC .or. apply_v_OBC)) .and. (CS%Res_fn_power_visc /= 2))
+  !$omp&       if ((.not.(apply_u_OBC .or. apply_v_OBC)) .and. (CS%Res_fn_power_visc /= 2) .and. &
+  !$omp&           (CS%Res_fn_power_visc < 100))
 
   !   Do this calculation on the extent used in MOM_hor_visc.F90, and
   ! MOM_tracer.F90 so that no halo update is needed.
   if (CS%Res_fn_power_visc >= 100) then
-    do j=js-1,je+1 ; do i=is-1,ie+1
+    do concurrent( j=js-1:je+1, i=is-1:ie+1 ) DO_LOCALITY(local(dx_term))
       dx_term = CS%f2_dx2_h(i,j) + CS%cg1(i,j)*CS%beta_dx2_h(i,j)
       if ((CS%Res_coef_visc * CS%cg1(i,j))**2 > dx_term) then
         CS%Res_fn_h(i,j) = 0.0
       else
         CS%Res_fn_h(i,j) = 1.0
       endif
-    enddo ; enddo
-    do J=js-1,Jeq ; do I=is-1,Ieq
+    enddo
+    do concurrent( J=js-1:Jeq, I=is-1:Ieq ) DO_LOCALITY(local(dx_term))
       dx_term = CS%f2_dx2_q(I,J) +  cg1_q(I,J) * CS%beta_dx2_q(I,J)
       if ((CS%Res_coef_visc * cg1_q(I,J))**2 > dx_term) then
         CS%Res_fn_q(I,J) = 0.0
       else
         CS%Res_fn_q(I,J) = 1.0
       endif
-    enddo ; enddo
+    enddo
   elseif (CS%Res_fn_power_visc == 2) then
     do concurrent( j=js-1:je+1, i=is-1:ie+1 ) DO_LOCALITY(local(dx_term))
       dx_term = CS%f2_dx2_h(i,j) + CS%cg1(i,j)*CS%beta_dx2_h(i,j)
@@ -484,7 +485,8 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
     enddo ; enddo
   endif
 
-  !$omp target update to(CS%Res_fn_h, CS%Res_fn_q) if (CS%Res_fn_power_visc /= 2)
+  !$omp target update to(CS%Res_fn_h, CS%Res_fn_q) &
+  !$omp&       if ((CS%Res_fn_power_visc /= 2) .and. (CS%Res_fn_power_visc < 100))
 
   if (CS%interpolate_Res_fn) then
     !$omp target update from(CS%Res_fn_h)
@@ -539,25 +541,26 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
         cg1_v(i,J) = 0.5 * (CS%cg1(i,j) + CS%cg1(i,j+1))
       enddo
     endif
-    !$omp target update from(cg1_u, cg1_v) if (CS%Res_fn_power_khth /= 2)
+    !$omp target update from(cg1_u, cg1_v) &
+    !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
 
     if (CS%Res_fn_power_khth >= 100) then
-      do j=js,je ; do I=is-1,Ieq
+      do concurrent( j=js:je, I=is-1:Ieq ) DO_LOCALITY(local(dx_term))
         dx_term = CS%f2_dx2_u(I,j) + cg1_u(I,j) * CS%beta_dx2_u(I,j)
         if ((CS%Res_coef_khth * cg1_u(I,j))**2 > dx_term) then
           CS%Res_fn_u(I,j) = 0.0
         else
           CS%Res_fn_u(I,j) = 1.0
         endif
-      enddo ; enddo
-      do J=js-1,Jeq ; do i=is,ie
+      enddo
+      do concurrent( J=js-1:Jeq, i=is:ie ) DO_LOCALITY(local(dx_term))
         dx_term = CS%f2_dx2_v(i,J) + cg1_v(i,J) * CS%beta_dx2_v(i,J)
         if ((CS%Res_coef_khth * cg1_v(i,J))**2 > dx_term) then
           CS%Res_fn_v(i,J) = 0.0
         else
           CS%Res_fn_v(i,J) = 1.0
         endif
-      enddo ; enddo
+      enddo
     elseif (CS%Res_fn_power_khth == 2) then
       do concurrent( j=js:je, I=is-1:Ieq ) DO_LOCALITY(local(dx_term))
         dx_term = CS%f2_dx2_u(I,j) + cg1_u(I,j) * CS%beta_dx2_u(I,j)
@@ -593,7 +596,8 @@ subroutine calc_resoln_function(h, tv, G, GV, US, CS, MEKE, OBC, dt)
             (dx_term + (CS%Res_coef_khth * US%L_T_to_m_s*cg1_v(i,J))**CS%Res_fn_power_khth)
       enddo ; enddo
     endif
-    !$omp target update to(CS%Res_fn_u, CS%Res_fn_v) if (CS%Res_fn_power_khth /= 2)
+    !$omp target update to(CS%Res_fn_u, CS%Res_fn_v) &
+    !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
   endif
 
 
@@ -2319,11 +2323,13 @@ subroutine VarMix_init(Time, G, GV, US, param_file, diag, CS)
                   (((G%CoriolisBu(I-1,J)-G%CoriolisBu(I-1,J-1)) * G%IdyCu(I-1,j))**2)) ) ))
     enddo
 
-    ! The Res_fn_power /= 2 paths in Calc_resoln_function need these on the arrays on the host
+    ! The Res_fn_power /= 2 and < 100 paths in Calc_resoln_function need these on the arrays on the host
     ! TODO: Remove these transfers once those paths are ported.
-    !$omp target update from(CS%f2_dx2_q, CS%beta_dx2_q) if (CS%Res_fn_power_visc /= 2)
+    !$omp target update from(CS%f2_dx2_q, CS%beta_dx2_q) &
+    !$omp&       if ((CS%Res_fn_power_visc /= 2) .and. (CS%Res_fn_power_visc < 100))
     !$omp target update from(CS%f2_dx2_u, CS%beta_dx2_u, &
-    !$omp&                   CS%f2_dx2_v, CS%beta_dx2_v) if (CS%Res_fn_power_khth /= 2)
+    !$omp&                   CS%f2_dx2_v, CS%beta_dx2_v) &
+    !$omp&       if ((CS%Res_fn_power_khth /= 2) .and. (CS%Res_fn_power_khth < 100))
 
   endif
 
