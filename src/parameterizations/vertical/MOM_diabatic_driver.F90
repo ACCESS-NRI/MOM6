@@ -712,6 +712,7 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
 
   logical :: showCallTree ! If true, show the call tree
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, Isq, Ieq, Jsq, Jeq, nz
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -1139,9 +1140,9 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     !  have salt conserved with SIS2 ice. So for SIS2, we can run with
     !  BOUND_SALINITY=False in MOM.F90.
     if (associated(tv%S) .and. associated(tv%salt_deficit)) then
-      !$omp target update from(h, tv%S)
+      !$omp target enter data map(to: tv%salt_deficit)
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
-      !$omp target update to(tv%S)
+      !$omp target exit data map(from: tv%salt_deficit)
     endif
 
     if (CS%diabatic_diff_tendency_diag) then
@@ -1157,10 +1158,9 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
       ent_t(i,j,K) = ent_s(i,j,K)
     enddo
     if (CS%tracer_tridiag) then
-      !$omp target update from(h, ent_t, ent_s, tv%T, tv%S)
-      call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
-      call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
-      !$omp target update to(tv%T, tv%S)
+      call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+      call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+      call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
     else
       call triDiagTS_Eulerian(G, GV, CS%diabatic_aux_CSp, is, ie, js, je, h, ent_s, tv%T, tv%S)
     endif
@@ -1523,6 +1523,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   integer, dimension(2) :: EOSdom ! The i-computational domain for the equation of state
 
   logical :: showCallTree ! If true, show the call tree
+  type(tracer_diabatic_CS), pointer :: tracer_diabatic_CSp ! The block sizes used by tracer_vertdiff
   integer :: i, j, k, is, ie, js, je, isd, ied, jsd, jed, Isq, Ieq, Jsq, Jeq, nz
 
   is   = G%isc  ; ie  = G%iec  ; js  = G%jsc  ; je  = G%jec ; nz = GV%ke
@@ -1884,43 +1885,60 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
     endif
 
     call cpu_clock_begin(id_clock_tridiag)
+
+    !$omp target update to(h)
+    !$omp target enter data map(to: tv, tv%T, tv%S, tv%SpV_avg, Kd_heat, Kd_salt, ent_s) map(alloc: ent_t, dz)
+    !$omp target enter data map(alloc: temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
+
     !  Keep salinity from falling below a small but positive threshold.
     !  This constraint is needed for SIS1 ice model, which can extract
     !  more salt than is present in the ocean. SIS2 does not suffer
     !  from this limitation, in which case we can let salinity=0 and still
     !  have salt conserved with SIS2 ice. So for SIS2, we can run with
     !  BOUND_SALINITY=False in MOM.F90.
-    if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+    if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+      !$omp target enter data map(to: tv%salt_deficit)
       call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+      !$omp target exit data map(from: tv%salt_deficit)
+    endif
 
     if (CS%diabatic_diff_tendency_diag) then
-      do k=1,nz ; do j=js,je ; do i=is,ie
+      do concurrent (k=1:nz, j=js:je, i=is:ie)
         temp_diag(i,j,k) = tv%T(i,j,k)
         saln_diag(i,j,k) = tv%S(i,j,k)
-      enddo ; enddo ; enddo
+      enddo
     endif
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
-    call thickness_to_dz(h, tv, dz, G, GV, US)
+    call thickness_to_dz(h, tv, dz, G, GV, US, do_offload=.true.)
 
     ! set ent_t=dt*Kd_heat/h_int and est_s=dt*Kd_salt/h_int on interfaces for use in the tridiagonal solver.
-    do j=js,je ; do i=is,ie
+    do concurrent (j=js:je, i=is:ie)
       ent_t(i,j,1) = 0. ; ent_t(i,j,nz+1) = 0.
       ent_s(i,j,1) = 0. ; ent_s(i,j,nz+1) = 0.
-    enddo ; enddo
+    enddo
 
-    !$OMP parallel do default(shared) private(I_dzval)
-    do K=2,nz ; do j=js,je ; do i=is,ie
+    do concurrent (K=2:nz, j=js:je, i=is:ie) DO_LOCALITY(local(I_dzval))
       I_dzval = 1.0 / (dz_neglect + 0.5*(dz(i,j,k-1) + dz(i,j,k)))
       ent_t(i,j,K) = dt * I_dzval * Kd_heat(i,j,k)
       ent_s(i,j,K) = dt * I_dzval * Kd_salt(i,j,k)
-    enddo ; enddo ; enddo
+    enddo
     if (showCallTree) call callTree_waypoint("done setting ent_t and ent_t from Kd_heat and " //&
                                              "Kd_salt (diabatic_ALE)")
 
     ! Changes T and S via the tridiagonal solver; no change to h
-    call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV)
-    call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV)
+    call extract_tracer_flow_member(CS%tracer_flow_CSp, tracer_diabatic_CSp=tracer_diabatic_CSp)
+    call tracer_vertdiff_Eulerian(h, ent_t, dt, tv%T, G, GV, CS=tracer_diabatic_CSp)
+    call tracer_vertdiff_Eulerian(h, ent_s, dt, tv%S, G, GV, CS=tracer_diabatic_CSp)
+
+    !$omp target update from(dz) if(CS%mix_boundary_tracer_ALE .or. CS%Use_KdWork_diag .or. CS%Use_N2_diag)
+    !$omp target update from(ent_t) if((CS%id_ea_t > 0) .or. (CS%id_eb_t > 0) .or. (CS%id_Tdif > 0))
+    !$omp target update from(temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
+    !$omp target exit data map(delete: temp_diag, saln_diag) if(CS%diabatic_diff_tendency_diag)
+    !$omp target exit data map(from: tv%T, tv%S, ent_s)
+    !$omp target exit data map(release: tv%SpV_avg, Kd_heat, Kd_salt)
+    !$omp target exit data map(release: tv)
+    !$omp target exit data map(delete: ent_t, dz)
 
     ! In ALE-mode, layer thicknesses do not change. Therefore, we can use h below
     if (CS%diabatic_diff_tendency_diag) then
@@ -2330,6 +2348,8 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
         if (associated(visc%h_ML)) visc%h_ML(:,:) = h_MLD(:,:)
         if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
       endif
+      ! bulkmixedlayer changes h on the host, but set_diffusivity uses it on the device.
+      !$omp target update to(h)
 
       !  Keep salinity from falling below a small but positive threshold.
       !  This constraint is needed for SIS1 ice model, which can extract
@@ -2337,8 +2357,12 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
       call cpu_clock_end(id_clock_mixedlayer)
       if (CS%debug) then
         call MOM_state_chksum("After mixedlayer ", u, v, h, G, GV, US, haloshift=0)
@@ -2764,8 +2788,13 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target update to(h)
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
 
       call cpu_clock_end(id_clock_mixedlayer)
       if (showCallTree) call callTree_waypoint("done with 2nd bulkmixedlayer (diabatic)")
@@ -2789,8 +2818,13 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
       !  from this limitation, in which case we can let salinity=0 and still
       !  have salt conserved with SIS2 ice. So for SIS2, we can run with
       !  BOUND_SALINITY=False in MOM.F90.
-      if (associated(tv%S) .and. associated(tv%salt_deficit)) &
+      if (associated(tv%S) .and. associated(tv%salt_deficit)) then
+        !$omp target update to(h)
+        !$omp target enter data map(to: tv, tv%S, tv%salt_deficit)
         call adjust_salt(h, tv, G, GV, CS%diabatic_aux_CSp)
+        !$omp target exit data map(from: tv%S, tv%salt_deficit)
+        !$omp target exit data map(release: tv)
+      endif
 
       if (CS%diabatic_diff_tendency_diag) then
         do k=1,nz ; do j=js,je ; do i=is,ie
