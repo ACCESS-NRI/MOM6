@@ -4978,49 +4978,65 @@ subroutine extract_surface_state(CS, sfc_state_in)
 
   if (CS%check_bad_sfc_vals) then
     numberOfErrors=0 ! count number of errors
-    !$omp target update from(sfc_state%sea_lev, sfc_state%u, sfc_state%v)
-    !$omp target update if(use_temperature) from(sfc_state%SSS, sfc_state%SST)
-    do j=js,je ; do i=is,ie
-      if (G%mask2dT(i,j)>0.) then
-        localError = sfc_state%sea_lev(i,j) < -G%bathyT(i,j) - G%Z_ref &
-                .or. sfc_state%sea_lev(i,j) >=  CS%bad_val_ssh_max + (G%meanSL(i,j) - G%Z_ref) &
-                .or. sfc_state%sea_lev(i,j) <= -CS%bad_val_ssh_max + (G%meanSL(i,j) - G%Z_ref) &
-                .or. sfc_state%sea_lev(i,j) + G%bathyT(i,j) + G%Z_ref < CS%bad_val_col_thick
-        if (use_temperature) localError = localError &
-                .or. sfc_state%SSS(i,j)<0.                        &
-                .or. sfc_state%SSS(i,j)>=CS%bad_val_sss_max       &
-                .or. sfc_state%SST(i,j)< CS%bad_val_sst_min       &
-                .or. sfc_state%SST(i,j)>=CS%bad_val_sst_max
-        if (localError) then
-          numberOfErrors=numberOfErrors+1
-          if (numberOfErrors<9) then ! Only report details for the first few errors
-            ig = i + G%HI%idg_offset ! Global i-index
-            jg = j + G%HI%jdg_offset ! Global j-index
-            if (use_temperature) then
-              write(msg(1:240),'(2(a,I0,1x),4(a,f8.3,1x),8(a,es11.4,1x))') &
-                'Extreme surface sfc_state detected: i=',ig,'j=',jg, &
-                'lon=',G%geoLonT(i,j), 'lat=',G%geoLatT(i,j), &
-                'x=',G%gridLonT(ig), 'y=',G%gridLatT(jg), &
-                'D=',US%Z_to_m*(G%bathyT(i,j)+G%Z_ref), 'SSH=',US%Z_to_m*sfc_state%sea_lev(i,j), &
-                'SST=',US%C_to_degC*sfc_state%SST(i,j), 'SSS=',US%S_to_ppt*sfc_state%SSS(i,j), &
-                'U-=',US%L_T_to_m_s*sfc_state%u(I-1,j), 'U+=',US%L_T_to_m_s*sfc_state%u(I,j), &
-                'V-=',US%L_T_to_m_s*sfc_state%v(i,J-1), 'V+=',US%L_T_to_m_s*sfc_state%v(i,J)
-            else
-              write(msg(1:240),'(2(a,I0,1x),4(a,f8.3,1x),6(a,es11.4))') &
-                'Extreme surface sfc_state detected: i=',ig,'j=',jg, &
-                'lon=',G%geoLonT(i,j), 'lat=',G%geoLatT(i,j), &
-                'x=',G%gridLonT(ig), 'y=',G%gridLatT(jg), &
-                'D=',US%Z_to_m*(G%bathyT(i,j)+G%Z_ref), 'SSH=',US%Z_to_m*sfc_state%sea_lev(i,j), &
-                'U-=',US%L_T_to_m_s*sfc_state%u(I-1,j), 'U+=',US%L_T_to_m_s*sfc_state%u(I,j), &
-                'V-=',US%L_T_to_m_s*sfc_state%v(i,J-1), 'V+=',US%L_T_to_m_s*sfc_state%v(i,J)
-            endif
-            call MOM_error(WARNING, trim(msg), all_print=.true.)
-          elseif (numberOfErrors==9) then ! Indicate once that there are more errors
-            call MOM_error(WARNING, 'There were more unreported extreme events!', all_print=.true.)
-          endif ! numberOfErrors
-        endif ! localError
-      endif ! mask2dT
-    enddo ; enddo
+    do concurrent (j=js:je, i=is:ie, G%mask2dT(i,j)>0.) DO_LOCALITY(local(localError) reduce(+: numberOfErrors))
+      localError = sfc_state%sea_lev(i,j) < -G%bathyT(i,j) - G%Z_ref &
+              .or. sfc_state%sea_lev(i,j) >=  CS%bad_val_ssh_max + (G%meanSL(i,j) - G%Z_ref) &
+              .or. sfc_state%sea_lev(i,j) <= -CS%bad_val_ssh_max + (G%meanSL(i,j) - G%Z_ref) &
+              .or. sfc_state%sea_lev(i,j) + G%bathyT(i,j) + G%Z_ref < CS%bad_val_col_thick
+      if (use_temperature) localError = localError &
+              .or. sfc_state%SSS(i,j)<0.                        &
+              .or. sfc_state%SSS(i,j)>=CS%bad_val_sss_max       &
+              .or. sfc_state%SST(i,j)< CS%bad_val_sst_min       &
+              .or. sfc_state%SST(i,j)>=CS%bad_val_sst_max
+      if (localError) numberOfErrors = numberOfErrors + 1
+    enddo
+    ! The scan is repeated on the host only to report the first few errors in order.
+    if (numberOfErrors>0) then
+      numberOfErrors=0
+      !$omp target update from(sfc_state%sea_lev, sfc_state%u, sfc_state%v)
+      !$omp target update if(use_temperature) from(sfc_state%SSS, sfc_state%SST)
+      do j=js,je ; do i=is,ie
+        if (G%mask2dT(i,j)>0.) then
+          localError = sfc_state%sea_lev(i,j) < -G%bathyT(i,j) - G%Z_ref &
+                  .or. sfc_state%sea_lev(i,j) >=  CS%bad_val_ssh_max + (G%meanSL(i,j) - G%Z_ref) &
+                  .or. sfc_state%sea_lev(i,j) <= -CS%bad_val_ssh_max + (G%meanSL(i,j) - G%Z_ref) &
+                  .or. sfc_state%sea_lev(i,j) + G%bathyT(i,j) + G%Z_ref < CS%bad_val_col_thick
+          if (use_temperature) localError = localError &
+                  .or. sfc_state%SSS(i,j)<0.                        &
+                  .or. sfc_state%SSS(i,j)>=CS%bad_val_sss_max       &
+                  .or. sfc_state%SST(i,j)< CS%bad_val_sst_min       &
+                  .or. sfc_state%SST(i,j)>=CS%bad_val_sst_max
+          if (localError) then
+            numberOfErrors=numberOfErrors+1
+            if (numberOfErrors<9) then ! Only report details for the first few errors
+              ig = i + G%HI%idg_offset ! Global i-index
+              jg = j + G%HI%jdg_offset ! Global j-index
+              if (use_temperature) then
+                write(msg(1:240),'(2(a,I0,1x),4(a,f8.3,1x),8(a,es11.4,1x))') &
+                  'Extreme surface sfc_state detected: i=',ig,'j=',jg, &
+                  'lon=',G%geoLonT(i,j), 'lat=',G%geoLatT(i,j), &
+                  'x=',G%gridLonT(ig), 'y=',G%gridLatT(jg), &
+                  'D=',US%Z_to_m*(G%bathyT(i,j)+G%Z_ref), 'SSH=',US%Z_to_m*sfc_state%sea_lev(i,j), &
+                  'SST=',US%C_to_degC*sfc_state%SST(i,j), 'SSS=',US%S_to_ppt*sfc_state%SSS(i,j), &
+                  'U-=',US%L_T_to_m_s*sfc_state%u(I-1,j), 'U+=',US%L_T_to_m_s*sfc_state%u(I,j), &
+                  'V-=',US%L_T_to_m_s*sfc_state%v(i,J-1), 'V+=',US%L_T_to_m_s*sfc_state%v(i,J)
+              else
+                write(msg(1:240),'(2(a,I0,1x),4(a,f8.3,1x),6(a,es11.4))') &
+                  'Extreme surface sfc_state detected: i=',ig,'j=',jg, &
+                  'lon=',G%geoLonT(i,j), 'lat=',G%geoLatT(i,j), &
+                  'x=',G%gridLonT(ig), 'y=',G%gridLatT(jg), &
+                  'D=',US%Z_to_m*(G%bathyT(i,j)+G%Z_ref), 'SSH=',US%Z_to_m*sfc_state%sea_lev(i,j), &
+                  'U-=',US%L_T_to_m_s*sfc_state%u(I-1,j), 'U+=',US%L_T_to_m_s*sfc_state%u(I,j), &
+                  'V-=',US%L_T_to_m_s*sfc_state%v(i,J-1), 'V+=',US%L_T_to_m_s*sfc_state%v(i,J)
+              endif
+              call MOM_error(WARNING, trim(msg), all_print=.true.)
+            elseif (numberOfErrors==9) then ! Indicate once that there are more errors
+              call MOM_error(WARNING, 'There were more unreported extreme events!', all_print=.true.)
+            endif ! numberOfErrors
+          endif ! localError
+        endif ! mask2dT
+      enddo ; enddo
+    endif ! numberOfErrors>0
     call sum_across_PEs(numberOfErrors)
     if (numberOfErrors>0) then
       write(msg(1:240),'(a,i0,a)') 'There were a total of ',numberOfErrors, &
