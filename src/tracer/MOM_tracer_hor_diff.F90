@@ -212,10 +212,10 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
   !$omp target enter data map(to: Reg, Reg%Tr, CS) map(alloc: khdt_x, khdt_y, kh_u, kh_v)
   !$ do m = 1, Reg%ntr
     !$omp target enter data map(to: Reg%Tr(m)%t)
-    !$omp target enter data map(to: Reg%Tr(m)%df_x) if(associated(Reg%Tr(m)%df_x))
-    !$omp target enter data map(to: Reg%Tr(m)%df_y) if(associated(Reg%Tr(m)%df_y))
-    !$omp target enter data map(to: Reg%Tr(m)%df2d_x) if(associated(Reg%Tr(m)%df2d_x))
-    !$omp target enter data map(to: Reg%Tr(m)%df2d_y) if(associated(Reg%Tr(m)%df2d_y))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df_x) if(associated(Reg%Tr(m)%df_x))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df_y) if(associated(Reg%Tr(m)%df_y))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df2d_x) if(associated(Reg%Tr(m)%df2d_x))
+    !$omp target enter data map(alloc: Reg%Tr(m)%df2d_y) if(associated(Reg%Tr(m)%df2d_y))
   !$ enddo
 
   ntr = Reg%ntr
@@ -340,42 +340,36 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
     endif ! VarMix
 
     if (CS%max_diff_CFL > 0.0) then
-      !$omp target update from(khdt_x, khdt_y, Kh_u, Kh_v)
       if ((CS%id_KhTr_u > 0) .or. (CS%id_KhTr_h > 0)) then
-        !$OMP parallel do default(shared) private(khdt_max)
-        do j=js,je ; do I=is-1,ie
+        do concurrent (j=js:je, I=is-1:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i+1,j))
           if (khdt_x(I,j) > khdt_max) then
             khdt_x(I,j) = khdt_max
             if (dt*(G%dy_Cu(I,j)*G%IdxCu(I,j)) > 0.0) &
               Kh_u(I,j,1) = khdt_x(I,j) / (dt*(G%dy_Cu(I,j)*G%IdxCu(I,j)))
           endif
-        enddo ; enddo
+        enddo
       else
-        !$OMP parallel do default(shared) private(khdt_max)
-        do j=js,je ; do I=is-1,ie
+        do concurrent (j=js:je, I=is-1:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i+1,j))
           khdt_x(I,j) = min(khdt_x(I,j), khdt_max)
-        enddo ; enddo
+        enddo
       endif
       if ((CS%id_KhTr_v > 0) .or. (CS%id_KhTr_h > 0)) then
-        !$OMP parallel do default(shared) private(khdt_max)
-        do J=js-1,je ; do i=is,ie
+        do concurrent (J=js-1:je, i=is:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i,j+1))
           if (khdt_y(i,J) > khdt_max) then
             khdt_y(i,J) = khdt_max
             if (dt*(G%dx_Cv(i,J)*G%IdyCv(i,J)) > 0.0) &
               Kh_v(i,J,1) = khdt_y(i,J) / (dt*(G%dx_Cv(i,J)*G%IdyCv(i,J)))
           endif
-        enddo ; enddo
+        enddo
       else
-        !$OMP parallel do default(shared) private(khdt_max)
-        do J=js-1,je ; do i=is,ie
+        do concurrent (J=js-1:je, i=is:ie) DO_LOCALITY(local(khdt_max))
           khdt_max = 0.125*CS%max_diff_CFL * min(G%areaT(i,j), G%areaT(i,j+1))
           khdt_y(i,J) = min(khdt_y(i,J), khdt_max)
-        enddo ; enddo
+        enddo
       endif
-      !$omp target update to(khdt_x, khdt_y, Kh_u, Kh_v)
     endif
 
   else ! .not. do_online
@@ -417,26 +411,28 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
     num_itts = 1 ; I_numitts = 1.0
   endif
 
+  ! Zero the whole of these arrays, because they are only allocated on the device above and all of
+  ! their values are copied back to the host below.
   do m=1,ntr
     if (associated(Reg%Tr(m)%df_x)) then
-      do k=1,nz ; do j=js,je ; do I=is-1,ie
+      do concurrent (k=1:nz, j=G%jsd:G%jed, I=G%IsdB:G%IedB)
         Reg%Tr(m)%df_x(I,j,k) = 0.0
-      enddo ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df_x)
+      enddo
     endif
     if (associated(Reg%Tr(m)%df_y)) then
-      do k=1,nz ; do J=js-1,je ; do i=is,ie
+      do concurrent (k=1:nz, J=G%JsdB:G%JedB, i=G%isd:G%ied)
         Reg%Tr(m)%df_y(i,J,k) = 0.0
-      enddo ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df_y)
+      enddo
     endif
     if (associated(Reg%Tr(m)%df2d_x)) then
-      do j=js,je ; do I=is-1,ie ; Reg%Tr(m)%df2d_x(I,j) = 0.0 ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df2d_x)
+      do concurrent (j=G%jsd:G%jed, I=G%IsdB:G%IedB)
+        Reg%Tr(m)%df2d_x(I,j) = 0.0
+      enddo
     endif
     if (associated(Reg%Tr(m)%df2d_y)) then
-      do J=js-1,je ; do i=is,ie ; Reg%Tr(m)%df2d_y(i,J) = 0.0 ; enddo ; enddo
-      !$omp target update to(Reg%Tr(m)%df2d_y)
+      do concurrent (J=G%JsdB:G%JedB, i=G%isd:G%ied)
+        Reg%Tr(m)%df2d_y(i,J) = 0.0
+      enddo
     endif
   enddo
 
@@ -525,58 +521,48 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
       call neutral_diffusion_calc_coeffs(G, GV, US, h, tv%T, tv%S, visc, CS%neutral_diffusion_CSp)
     endif
 
-    do k=1,nz+1
-      do J=js-1,je
-        do i=is,ie
-          Coef_y(i,J,K) = I_numitts * khdt_y(i,J)
-        enddo
-      enddo
+    !$omp target enter data map(alloc: Coef_x, Coef_y)
+    do concurrent (K=1:nz+1, J=js-1:je, i=is:ie)
+      Coef_y(i,J,K) = I_numitts * khdt_y(i,J)
     enddo
-    do k=1,nz+1
-      do j=js,je
-        do I=is-1,ie
-          Coef_x(I,j,K) = I_numitts * khdt_x(I,j)
-        enddo
-      enddo
+    do concurrent (K=1:nz+1, j=js:je, I=is-1:ie)
+      Coef_x(I,j,K) = I_numitts * khdt_x(I,j)
     enddo
 
     if (CS%KhTr_use_vert_struct) then
       if (CS%full_depth_khtr_min) then
-        do K=2,nz+1
-          do J=js-1,je
-            do i=is,ie
-              Coef_y(i,J,K) = Coef_y(i,J,1) * 0.5 * ( VarMix%khtr_struct(i,j,k-1) + VarMix%khtr_struct(i,j+1,k-1) )
-              Coef_min = I_numitts * dt * (CS%KhTr_min*(G%dx_Cv(i,J)*G%IdyCv(i,J)))
-              Coef_y(i,J,K) = max(Coef_y(i,J,K), Coef_min)
-            enddo
-          enddo
+        !$omp target enter data map(to: VarMix%khtr_struct)
+        do concurrent (K=2:nz+1, J=js-1:je, i=is:ie) DO_LOCALITY(local(Coef_min))
+          Coef_y(i,J,K) = Coef_y(i,J,1) * 0.5 * ( VarMix%khtr_struct(i,j,k-1) + VarMix%khtr_struct(i,j+1,k-1) )
+          Coef_min = I_numitts * dt * (CS%KhTr_min*(G%dx_Cv(i,J)*G%IdyCv(i,J)))
+          Coef_y(i,J,K) = max(Coef_y(i,J,K), Coef_min)
         enddo
-        do k=2,nz+1
-          do j=js,je
-            do I=is-1,ie
-              Coef_x(I,j,K) = Coef_x(I,j,1) * 0.5 * ( VarMix%khtr_struct(i,j,k-1) + VarMix%khtr_struct(i+1,j,k-1) )
-              Coef_min = I_numitts * dt * (CS%KhTr_min*(G%dy_Cu(I,j)*G%IdxCu(I,j)))
-              Coef_x(I,j,K) = max(Coef_x(I,j,K), Coef_min)
-            enddo
-          enddo
+        do concurrent (K=2:nz+1, j=js:je, I=is-1:ie) DO_LOCALITY(local(Coef_min))
+          Coef_x(I,j,K) = Coef_x(I,j,1) * 0.5 * ( VarMix%khtr_struct(i,j,k-1) + VarMix%khtr_struct(i+1,j,k-1) )
+          Coef_min = I_numitts * dt * (CS%KhTr_min*(G%dy_Cu(I,j)*G%IdxCu(I,j)))
+          Coef_x(I,j,K) = max(Coef_x(I,j,K), Coef_min)
         enddo
+        !$omp target exit data map(release: VarMix%khtr_struct)
       else
-        do K=2,nz+1
-          do J=js-1,je
-            do i=is,ie
-              Coef_y(i,J,K) = Coef_y(i,J,1) * 0.5 * ( VarMix%ebt_struct(i,j,k-1) + VarMix%ebt_struct(i,j+1,k-1) )
-            enddo
-          enddo
+        !$omp target enter data map(to: VarMix%ebt_struct)
+        do concurrent (K=2:nz+1, J=js-1:je, i=is:ie)
+          Coef_y(i,J,K) = Coef_y(i,J,1) * 0.5 * ( VarMix%ebt_struct(i,j,k-1) + VarMix%ebt_struct(i,j+1,k-1) )
         enddo
-        do k=2,nz+1
-          do j=js,je
-            do I=is-1,ie
-              Coef_x(I,j,K) = Coef_x(I,j,1) * 0.5 * ( VarMix%ebt_struct(i,j,k-1) + VarMix%ebt_struct(i+1,j,k-1) )
-            enddo
-          enddo
+        do concurrent (K=2:nz+1, j=js:je, I=is-1:ie)
+          Coef_x(I,j,K) = Coef_x(I,j,1) * 0.5 * ( VarMix%ebt_struct(i,j,k-1) + VarMix%ebt_struct(i+1,j,k-1) )
         enddo
+        !$omp target exit data map(release: VarMix%ebt_struct)
       endif
     endif
+
+    ! neutral_diffusion runs on the host.  It only uses the levels below the first one when the
+    ! diffusivity has a vertical structure.
+    !$ if (allocated(VarMix%khtr_struct)) then
+      !$omp target update from(Coef_x, Coef_y)
+    !$ else
+      !$omp target update from(Coef_x(:,:,1), Coef_y(:,:,1))
+    !$ endif
+    !$omp target exit data map(release: Coef_x, Coef_y)
 
     do itt=1,num_itts
       if (CS%show_call_tree) call callTree_waypoint("Calling neutral diffusion (tracer_hordiff)",itt)
@@ -594,14 +580,10 @@ subroutine tracer_hordiff(h, dt, MEKE, VarMix, visc, G, GV, US, CS, Reg, tv, do_
       call neutral_diffusion(G, GV,  h, Coef_x, Coef_y, I_numitts*dt, Reg, US, CS%neutral_diffusion_CSp)
     enddo ! itt
 
-    ! neutral_diffusion runs on the host and changes the tracers and their diagnostic diffusive fluxes
-    ! there, but they are copied back from the device below, so the device copies must get these values.
+    ! neutral_diffusion runs on the host and changes the tracers there, but they are copied back
+    ! from the device below, so the device copies must get these values.
     !$ do m = 1, Reg%ntr
       !$omp target update to(Reg%Tr(m)%t)
-      !$omp target update to(Reg%Tr(m)%df_x) if(associated(Reg%Tr(m)%df_x))
-      !$omp target update to(Reg%Tr(m)%df_y) if(associated(Reg%Tr(m)%df_y))
-      !$omp target update to(Reg%Tr(m)%df2d_x) if(associated(Reg%Tr(m)%df2d_x))
-      !$omp target update to(Reg%Tr(m)%df2d_y) if(associated(Reg%Tr(m)%df2d_y))
     !$ enddo
 
   else    ! following if not using neutral diffusion, but instead along-surface diffusion
