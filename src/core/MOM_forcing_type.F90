@@ -2660,7 +2660,7 @@ end subroutine register_forcing_type_diags
 
 !> Accumulate the forcing over time steps, taking input from a mechanical forcing type
 !! and a temporary forcing-flux type.
-subroutine forcing_accumulate(flux_tmp, forces, fluxes, G, wt2)
+subroutine forcing_accumulate(flux_tmp, forces, fluxes, G, wt2, do_offload)
   type(forcing),         intent(in)    :: flux_tmp !< A temporary structure with current
                                                  !!thermodynamic forcing fields
   type(mech_forcing),    intent(in)    :: forces !< A structure with the driving mechanical forces
@@ -2668,18 +2668,20 @@ subroutine forcing_accumulate(flux_tmp, forces, fluxes, G, wt2)
                                                  !! thermodynamic forcing fields
   type(ocean_grid_type), intent(inout) :: G      !< The ocean's grid structure
   real,                  intent(out)   :: wt2    !< The relative weight of the new fluxes [nondim]
+  logical,     optional, intent(in)    :: do_offload !< If true, the loops of fluxes_accumulate over the
+                                                 !! arrays that it lists run on the device (default false).
 
   ! This subroutine copies mechancal forcing from flux_tmp to fluxes and
   ! stores the time-weighted averages of the various buoyancy fluxes in fluxes,
   ! and increments the amount of time over which the buoyancy forcing should be
   ! applied, all via a call to fluxes accumulate.
 
-  call fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
+  call fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces, do_offload=do_offload)
 
 end subroutine forcing_accumulate
 
 !> Accumulate the thermodynamic fluxes over time steps
-subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
+subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces, do_offload)
   type(forcing),             intent(in)    :: flux_tmp !< A temporary structure with current
                                                      !! thermodynamic forcing fields
   type(forcing),             intent(inout) :: fluxes !< A structure containing time-averaged
@@ -2687,6 +2689,15 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
   type(ocean_grid_type),     intent(inout) :: G      !< The ocean's grid structure
   real,                      intent(out)   :: wt2    !< The relative weight of the new fluxes [nondim]
   type(mech_forcing), optional, intent(in) :: forces !< A structure with the driving mechanical forces
+  logical,            optional, intent(in) :: do_offload !< If true, the loops over the pressure, ustar,
+                                                     !! tau_mag, gustless, water, heat, salt, heat content,
+                                                     !! ice fraction and u10_sqr arrays run on the device
+                                                     !! (default false).  The caller must then have made
+                                                     !! fluxes, flux_tmp and forces and these arrays of them
+                                                     !! present on the device, and must copy back the results
+                                                     !! it needs.  The loops over the other arrays (ice shelf,
+                                                     !! MARBL, salt_left_behind, heat_added and
+                                                     !! carbon_content_lrunoff) always run on the host.
 
   ! This subroutine copies mechanical forcing from flux_tmp to fluxes and
   ! stores the time-weighted averages of the various buoyancy fluxes in fluxes,
@@ -2694,8 +2705,10 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
   ! applied based on the time interval stored in flux_tmp.
 
   real :: wt1  ! The relative weight of the previous fluxes [nondim]
+  logical :: use_device ! If true, the loops over the arrays listed for do_offload run on the device.
   integer :: i, j, is, ie, js, je, Isq, Ieq, Jsq, Jeq, n
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
   is   = G%isc   ; ie   = G%iec    ; js   = G%jsc   ; je   = G%jec
   Isq  = G%IscB  ; Ieq  = G%IecB   ; Jsq  = G%JscB  ; Jeq  = G%JecB
   isd  = G%isd   ; ied  = G%ied    ; jsd  = G%jsd   ; jed  = G%jed
@@ -2713,38 +2726,54 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
   ! Copy over the pressure fields and accumulate averages of ustar or tau_mag, either from the forcing
   ! type or from the temporary fluxes type.
   if (present(forces)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%p_surf(i,j) = forces%p_surf(i,j)
       fluxes%p_surf_full(i,j) = forces%p_surf_full(i,j)
     enddo ; enddo
 
-    if (associated(fluxes%ustar)) then ; do j=js,je ; do i=is,ie
-      fluxes%ustar(i,j) = wt1*fluxes%ustar(i,j) + wt2*forces%ustar(i,j)
-    enddo ; enddo ; endif
-    if (associated(fluxes%tau_mag)) then ; do j=js,je ; do i=is,ie
-      fluxes%tau_mag(i,j) = wt1*fluxes%tau_mag(i,j) + wt2*forces%tau_mag(i,j)
-    enddo ; enddo ; endif
+    if (associated(fluxes%ustar)) then
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+      do j=js,je ; do i=is,ie
+        fluxes%ustar(i,j) = wt1*fluxes%ustar(i,j) + wt2*forces%ustar(i,j)
+      enddo ; enddo
+    endif
+    if (associated(fluxes%tau_mag)) then
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+      do j=js,je ; do i=is,ie
+        fluxes%tau_mag(i,j) = wt1*fluxes%tau_mag(i,j) + wt2*forces%tau_mag(i,j)
+      enddo ; enddo
+    endif
   else
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%p_surf(i,j) = flux_tmp%p_surf(i,j)
       fluxes%p_surf_full(i,j) = flux_tmp%p_surf_full(i,j)
     enddo ; enddo
 
-    if (associated(fluxes%ustar)) then ; do j=js,je ; do i=is,ie
-      fluxes%ustar(i,j) = wt1*fluxes%ustar(i,j) + wt2*flux_tmp%ustar(i,j)
-    enddo ; enddo ; endif
-    if (associated(fluxes%tau_mag)) then ; do j=js,je ; do i=is,ie
-      fluxes%tau_mag(i,j) = wt1*fluxes%tau_mag(i,j) + wt2*flux_tmp%tau_mag(i,j)
-    enddo ; enddo ; endif
+    if (associated(fluxes%ustar)) then
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+      do j=js,je ; do i=is,ie
+        fluxes%ustar(i,j) = wt1*fluxes%ustar(i,j) + wt2*flux_tmp%ustar(i,j)
+      enddo ; enddo
+    endif
+    if (associated(fluxes%tau_mag)) then
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+      do j=js,je ; do i=is,ie
+        fluxes%tau_mag(i,j) = wt1*fluxes%tau_mag(i,j) + wt2*flux_tmp%tau_mag(i,j)
+      enddo ; enddo
+    endif
   endif
 
   ! Average ustar_gustless.
   if (associated(fluxes%ustar_gustless)) then
     if (fluxes%gustless_accum_bug) then
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
       do j=js,je ; do i=is,ie
         fluxes%ustar_gustless(i,j) = flux_tmp%ustar_gustless(i,j)
       enddo ; enddo
     else
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
       do j=js,je ; do i=is,ie
         fluxes%ustar_gustless(i,j) = wt1*fluxes%ustar_gustless(i,j) + wt2*flux_tmp%ustar_gustless(i,j)
       enddo ; enddo
@@ -2752,12 +2781,14 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
   endif
 
   if (associated(fluxes%tau_mag_gustless)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%tau_mag_gustless(i,j) = wt1*fluxes%tau_mag_gustless(i,j) + wt2*flux_tmp%tau_mag_gustless(i,j)
     enddo ; enddo
   endif
 
   ! Average the water, heat, and salt fluxes.
+  !$omp target teams distribute parallel do collapse(2) if(target: use_device)
   do j=js,je ; do i=is,ie
     fluxes%evap(i,j) = wt1*fluxes%evap(i,j) + wt2*flux_tmp%evap(i,j)
     fluxes%lprec(i,j) = wt1*fluxes%lprec(i,j) + wt2*flux_tmp%lprec(i,j)
@@ -2782,16 +2813,19 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
   ! Unlike the other water-group fields above, fluxes%srunoff is only associated when
   ! submarine-melt coupling is actually configured, so it needs its own guard here.
   if (associated(fluxes%srunoff) .and. associated(flux_tmp%srunoff)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%srunoff(i,j) = wt1*fluxes%srunoff(i,j) + wt2*flux_tmp%srunoff(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%salt_flux_in) .and. associated(flux_tmp%salt_flux_in)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%salt_flux_in(i,j) = wt1*fluxes%salt_flux_in(i,j) + wt2*flux_tmp%salt_flux_in(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%salt_flux_added) .and. associated(flux_tmp%salt_flux_added)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%salt_flux_added(i,j) = wt1*fluxes%salt_flux_added(i,j) + wt2*flux_tmp%salt_flux_added(i,j)
     enddo ; enddo
@@ -2810,47 +2844,56 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
   endif
   ! These might always be associated, in which case they can be combined?
   if (associated(fluxes%heat_content_cond) .and. associated(flux_tmp%heat_content_cond)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_cond(i,j) = wt1*fluxes%heat_content_cond(i,j) + wt2*flux_tmp%heat_content_cond(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_evap) .and. associated(flux_tmp%heat_content_evap)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_evap(i,j) = wt1*fluxes%heat_content_evap(i,j) + wt2*flux_tmp%heat_content_evap(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_lprec) .and. associated(flux_tmp%heat_content_lprec)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_lprec(i,j) = wt1*fluxes%heat_content_lprec(i,j) + wt2*flux_tmp%heat_content_lprec(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_fprec) .and. associated(flux_tmp%heat_content_fprec)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_fprec(i,j) = wt1*fluxes%heat_content_fprec(i,j) + wt2*flux_tmp%heat_content_fprec(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_vprec) .and. associated(flux_tmp%heat_content_vprec)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_vprec(i,j) = wt1*fluxes%heat_content_vprec(i,j) + wt2*flux_tmp%heat_content_vprec(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_lrunoff) .and. associated(flux_tmp%heat_content_lrunoff)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_lrunoff(i,j) = wt1*fluxes%heat_content_lrunoff(i,j) + wt2*flux_tmp%heat_content_lrunoff(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_frunoff) .and. associated(flux_tmp%heat_content_frunoff)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_frunoff(i,j) = wt1*fluxes%heat_content_frunoff(i,j) + wt2*flux_tmp%heat_content_frunoff(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_lrunoff_glc) .and. associated(flux_tmp%heat_content_lrunoff_glc)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_lrunoff_glc(i,j) = wt1*fluxes%heat_content_lrunoff_glc(i,j) + &
                                              wt2*flux_tmp%heat_content_lrunoff_glc(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%heat_content_frunoff_glc) .and. associated(flux_tmp%heat_content_frunoff_glc)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%heat_content_frunoff_glc(i,j) = wt1*fluxes%heat_content_frunoff_glc(i,j) + &
                                              wt2*flux_tmp%heat_content_frunoff_glc(i,j)
@@ -2953,11 +2996,13 @@ subroutine fluxes_accumulate(flux_tmp, fluxes, G, wt2, forces)
     enddo ; enddo ; enddo
   endif
   if (associated(fluxes%ice_fraction) .and. associated(flux_tmp%ice_fraction)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=jsd,jed ; do i=isd,ied
       fluxes%ice_fraction(i,j)  = wt1*fluxes%ice_fraction(i,j) + wt2*flux_tmp%ice_fraction(i,j)
     enddo ; enddo
   endif
   if (associated(fluxes%u10_sqr) .and. associated(flux_tmp%u10_sqr)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=jsd,jed ; do i=isd,ied
       fluxes%u10_sqr(i,j)  = wt1*fluxes%u10_sqr(i,j) + wt2*flux_tmp%u10_sqr(i,j)
     enddo ; enddo
@@ -2972,29 +3017,37 @@ end subroutine fluxes_accumulate
 
 !> This subroutine copies the computational domains of common forcing fields
 !! from a mech_forcing type to a (thermodynamic) forcing type.
-subroutine copy_common_forcing_fields(forces, fluxes, G, skip_pres)
+subroutine copy_common_forcing_fields(forces, fluxes, G, skip_pres, do_offload)
   type(mech_forcing),      intent(in)    :: forces   !< A structure with the driving mechanical forces
   type(forcing),           intent(inout) :: fluxes   !< A structure containing thermodynamic forcing fields
   type(ocean_grid_type),   intent(in)    :: G        !< grid type
   logical,       optional, intent(in)    :: skip_pres !< If present and true, do not copy pressure fields.
+  logical,       optional, intent(in)    :: do_offload !< If true, the copies are done on the device (default
+                                                     !! false).  The caller must then have made forces and fluxes
+                                                     !! and the arrays that are copied present on the device.
 
   logical :: do_pres
+  logical :: use_device ! If true, the copies are done on the device.
   integer :: i, j, is, ie, js, je
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
   do_pres = .true. ; if (present(skip_pres)) do_pres = .not.skip_pres
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
 
   if (associated(forces%ustar) .and. associated(fluxes%ustar)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%ustar(i,j) = forces%ustar(i,j)
     enddo ; enddo
   endif
   if (associated(forces%omega_w2x) .and. associated(fluxes%omega_w2x)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%omega_w2x(i,j) = forces%omega_w2x(i,j)
     enddo ; enddo
   endif
   if (associated(forces%tau_mag) .and. associated(fluxes%tau_mag)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       fluxes%tau_mag(i,j) = forces%tau_mag(i,j)
     enddo ; enddo
@@ -3002,13 +3055,15 @@ subroutine copy_common_forcing_fields(forces, fluxes, G, skip_pres)
 
   if (do_pres) then
     if (associated(forces%p_surf) .and. associated(fluxes%p_surf)) then
-      do j=js,je ; do i=is,ie
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
         fluxes%p_surf(i,j) = forces%p_surf(i,j)
       enddo ; enddo
     endif
 
     if (associated(forces%p_surf_full) .and. associated(fluxes%p_surf_full)) then
-      do j=js,je ; do i=is,ie
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
         fluxes%p_surf_full(i,j) = forces%p_surf_full(i,j)
       enddo ; enddo
     endif
@@ -3024,23 +3079,37 @@ end subroutine copy_common_forcing_fields
 
 !> This subroutine calculates certain derived forcing fields based on information
 !! from a mech_forcing type and stores them in a (thermodynamic) forcing type.
-subroutine set_derived_forcing_fields(forces, fluxes, G, US, Rho0)
+subroutine set_derived_forcing_fields(forces, fluxes, G, US, Rho0, do_offload)
   type(mech_forcing),      intent(in)    :: forces   !< A structure with the driving mechanical forces
   type(forcing),           intent(inout) :: fluxes   !< A structure containing thermodynamic forcing fields
   type(ocean_grid_type),   intent(in)    :: G        !< grid type
   type(unit_scale_type),   intent(in)    :: US       !< A dimensional unit scaling type
   real,                    intent(in)    :: Rho0     !< A reference density of seawater [R ~> kg m-3],
                                                      !! as used to calculate ustar.
+  logical,       optional, intent(in)    :: do_offload !< If true, the derived fields are found on the device
+                                                     !! (default false).  The caller must then have made forces
+                                                     !! and fluxes and the arrays that are used present there.
 
   real :: taux2, tauy2 ! Squared wind stress components [R2 L2 Z2 T-4 ~> Pa2].
   real :: Irho0        ! Inverse of the mean density rescaled to [Z L-1 R-1 ~> m3 kg-1]
+  real :: L_to_Z       ! A copy of US%L_to_Z for use on the device [Z L-1 ~> 1]
+  logical :: do_ustar_gustless ! If true, fluxes%ustar_gustless is set.
+  logical :: do_tau_mag_gustless ! If true, fluxes%tau_mag_gustless is set.
+  logical :: gustless_accum_bug ! A copy of fluxes%gustless_accum_bug for use on the device.
+  logical :: use_device ! If true, the derived fields are found on the device.
   integer :: i, j, is, ie, js, je
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
   Irho0 = US%L_to_Z / Rho0
+  L_to_Z = US%L_to_Z
+  do_ustar_gustless = associated(fluxes%ustar_gustless)
+  do_tau_mag_gustless = associated(fluxes%tau_mag_gustless)
+  gustless_accum_bug = fluxes%gustless_accum_bug
 
   if ( associated(forces%taux) .and. associated(forces%tauy) .and. &
        (associated(fluxes%ustar_gustless) .or. associated(fluxes%tau_mag_gustless)) ) then
+    !$omp target teams distribute parallel do collapse(2) private(taux2, tauy2) if(target: use_device)
     do j=js,je ; do i=is,ie
       taux2 = 0.0
       if ((G%mask2dCu(I-1,j) + G%mask2dCu(I,j)) > 0.0) &
@@ -3053,16 +3122,16 @@ subroutine set_derived_forcing_fields(forces, fluxes, G, US, Rho0)
                  G%mask2dCv(i,J) * (forces%tauy(i,J)**2)) / &
                 (G%mask2dCv(i,J-1) + G%mask2dCv(i,J))
 
-      if (associated(fluxes%ustar_gustless)) then
-        if (fluxes%gustless_accum_bug) then
+      if (do_ustar_gustless) then
+        if (gustless_accum_bug) then
           ! This change is just for computational efficiency, but it is wrapped with another change.
-          fluxes%ustar_gustless(i,j) = sqrt(US%L_to_Z * sqrt(taux2 + tauy2) / Rho0)
+          fluxes%ustar_gustless(i,j) = sqrt(L_to_Z * sqrt(taux2 + tauy2) / Rho0)
         else
           fluxes%ustar_gustless(i,j) = sqrt(sqrt(taux2 + tauy2) * Irho0)
         endif
       endif
-      if (associated(fluxes%tau_mag_gustless)) then
-        fluxes%tau_mag_gustless(i,j) = US%L_to_Z*sqrt(taux2 + tauy2)
+      if (do_tau_mag_gustless) then
+        fluxes%tau_mag_gustless(i,j) = L_to_Z*sqrt(taux2 + tauy2)
       endif
     enddo ; enddo
   endif
@@ -3072,84 +3141,135 @@ end subroutine set_derived_forcing_fields
 
 !> This subroutine determines the net mass source to the ocean from
 !! a (thermodynamic) forcing type and stores it in a mech_forcing type.
-subroutine set_net_mass_forcing(fluxes, forces, G, US)
+subroutine set_net_mass_forcing(fluxes, forces, G, US, do_offload)
   type(forcing),           intent(in)    :: fluxes   !< A structure containing thermodynamic forcing fields
   type(mech_forcing),      intent(inout) :: forces   !< A structure with the driving mechanical forces
   type(unit_scale_type),   intent(in)    :: US       !< A dimensional unit scaling type
   type(ocean_grid_type),   intent(in)    :: G        !< The ocean grid type
+  logical,       optional, intent(in)    :: do_offload !< If true, the net mass source is found on the device
+                                                     !! (default false), as get_net_mass_forcing describes.
 
   if (associated(forces%net_mass_src)) &
-    call get_net_mass_forcing(fluxes, G, US, forces%net_mass_src)
+    call get_net_mass_forcing(fluxes, G, US, forces%net_mass_src, do_offload=do_offload)
 
 end subroutine set_net_mass_forcing
 
 !> This subroutine calculates determines the net mass source to the ocean from
 !! a (thermodynamic) forcing type and stores it in a provided array.
-subroutine get_net_mass_forcing(fluxes, G, US, net_mass_src)
+subroutine get_net_mass_forcing(fluxes, G, US, net_mass_src, do_offload)
   type(forcing),                    intent(in)  :: fluxes !< A structure containing thermodynamic forcing fields
   type(ocean_grid_type),            intent(in)  :: G      !< The ocean grid type
   type(unit_scale_type),            intent(in)  :: US     !< A dimensional unit scaling type
   real, dimension(SZI_(G),SZJ_(G)), intent(out) :: net_mass_src !< The net mass flux of water into the ocean
                                                           !! [R Z T-1 ~> kg m-2 s-1].
+  logical,               optional, intent(in)  :: do_offload !< If true, the net mass source is found on the
+                                                          !! device (default false).  The caller must then have
+                                                          !! made fluxes, its water flux arrays and net_mass_src
+                                                          !! present there.
 
+  logical :: use_device ! If true, the net mass source is found on the device.
   integer :: i, j, is, ie, js, je
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
-  net_mass_src(:,:) = 0.0
-  if (associated(fluxes%lprec)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%lprec(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%fprec)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%fprec(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%vprec)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%vprec(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%lrunoff)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%lrunoff(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%frunoff)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%frunoff(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%srunoff)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%srunoff(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%lrunoff_glc)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%lrunoff_glc(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%frunoff_glc)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%frunoff_glc(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%evap)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%evap(i,j)
-  enddo ; enddo ; endif
-  if (associated(fluxes%seaice_melt)) then ; do j=js,je ; do i=is,ie
-    net_mass_src(i,j) = net_mass_src(i,j) + fluxes%seaice_melt(i,j)
-  enddo ; enddo ; endif
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
+
+  !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+  do j=G%jsd,G%jed ; do i=G%isd,G%ied
+    net_mass_src(i,j) = 0.0
+  enddo ; enddo
+  if (associated(fluxes%lprec)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%lprec(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%fprec)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%fprec(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%vprec)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%vprec(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%lrunoff)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%lrunoff(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%frunoff)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%frunoff(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%srunoff)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%srunoff(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%lrunoff_glc)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%lrunoff_glc(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%frunoff_glc)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%frunoff_glc(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%evap)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%evap(i,j)
+    enddo ; enddo
+  endif
+  if (associated(fluxes%seaice_melt)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
+    do j=js,je ; do i=is,ie
+      net_mass_src(i,j) = net_mass_src(i,j) + fluxes%seaice_melt(i,j)
+    enddo ; enddo
+  endif
 
 end subroutine get_net_mass_forcing
 
 !> This subroutine copies the computational domains of common forcing fields
 !! from a mech_forcing type to a (thermodynamic) forcing type.
-subroutine copy_back_forcing_fields(fluxes, forces, G)
+subroutine copy_back_forcing_fields(fluxes, forces, G, do_offload)
   type(forcing),           intent(in)    :: fluxes   !< A structure containing thermodynamic forcing fields
   type(mech_forcing),      intent(inout) :: forces   !< A structure with the driving mechanical forces
   type(ocean_grid_type),   intent(in)    :: G        !< grid type
+  logical,       optional, intent(in)    :: do_offload !< If true, the copies are done on the device (default
+                                                     !! false).  The caller must then have made forces and fluxes
+                                                     !! and the arrays that are copied present on the device.
 
+  logical :: use_device ! If true, the copies are done on the device.
   integer :: i, j, is, ie, js, je
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
+
   if (associated(forces%ustar) .and. associated(fluxes%ustar)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       forces%ustar(i,j) = fluxes%ustar(i,j)
     enddo ; enddo
   endif
   if (associated(forces%omega_w2x) .and. associated(fluxes%omega_w2x)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       forces%omega_w2x(i,j) = fluxes%omega_w2x(i,j)
     enddo ; enddo
   endif
   if (associated(forces%tau_mag) .and. associated(fluxes%tau_mag)) then
+    !$omp target teams distribute parallel do collapse(2) if(target: use_device)
     do j=js,je ; do i=is,ie
       forces%tau_mag(i,j) = fluxes%tau_mag(i,j)
     enddo ; enddo

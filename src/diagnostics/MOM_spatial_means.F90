@@ -751,7 +751,7 @@ subroutine global_j_mean(array, j_mean, G, mask, scale, tmp_scale, unscale)
 end subroutine global_j_mean
 
 !> Adjust 2d array such that area mean is zero without moving the zero contour
-subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
+subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale, omp_offload)
   type(ocean_grid_type),            intent(in)    :: G       !< Grid structure
   real, dimension(SZI_(G),SZJ_(G)), intent(inout) :: array   !< 2D array to be adjusted in  arbitrary units [a],
                                                              !! or arbitrary rescaled units [A ~> a] if unscale
@@ -765,6 +765,11 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
                                                              !! units to enable the use of the reproducing sums.
                                                              !! Here unit_scale and unscale are synonymous, but unscale
                                                              !! is preferred and takes precedence if both are present.
+  logical,                optional, intent(in)    :: omp_offload !< If present and true, array is present on the
+                                                             !! device and is adjusted there, and only the area
+                                                             !! integrals come back to the host.  The caller must copy
+                                                             !! array to and from the device as needed.  G%areaT must
+                                                             !! also be present.  The default is false.
   ! Local variables
   ! In the following comments, [A ~> a] is used to indicate the arbitrary, possibly rescaled units of the
   ! input array while [a] indicates the unscaled (e.g., mks) units that can be used with the reproducing sums
@@ -776,7 +781,10 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
   real :: scalefac  ! A scaling factor for the variable [a A-1 ~> 1]
   real :: areaIntPosVals, areaIntNegVals ! The global area integral of the positive and negative values [m2 a]
   real :: posScale, negScale ! The scaling factor to apply to positive or negative values [nondim]
+  logical :: use_device ! If true, the loops over the domain run on the device.
   integer :: i,j
+
+  use_device = .false. ; if (present(omp_offload)) use_device = omp_offload
 
   scalefac = 1.0
   if (present(unscale)) then ; scalefac = unscale
@@ -785,6 +793,11 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
   ! areaXposVals(:,:) = 0.  ! This zeros out halo points.
   ! areaXnegVals(:,:) = 0.  ! This zeros out halo points.
 
+  ! When these arrays are present on the device, the reproducing sums below also add up the
+  ! values in areaXposVals and areaXnegVals there, from their device copies.
+  !$omp target enter data map(alloc: posVals, negVals, areaXposVals, areaXnegVals) if(use_device)
+
+  !$omp target teams distribute parallel do collapse(2) if(target: use_device)
   do j=G%jsc,G%jec ; do i=G%isc,G%iec
     posVals(i,j) = max(0., array(i,j))
     areaXposVals(i,j) = G%areaT(i,j) * posVals(i,j)
@@ -803,17 +816,21 @@ subroutine adjust_area_mean_to_zero(array, G, scaling, unit_scale, unscale)
   if ((areaIntPosVals>0.).and.(areaIntNegVals<0.)) then ! Only adjust if possible
     if (areaIntPosVals>-areaIntNegVals) then ! Scale down positive values
       posScale = - areaIntNegVals / areaIntPosVals
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
       do j=G%jsc,G%jec ; do i=G%isc,G%iec
         array(i,j) = (posScale * posVals(i,j)) + negVals(i,j)
       enddo ; enddo
     elseif (areaIntPosVals<-areaIntNegVals) then ! Scale down negative values
       negScale = - areaIntPosVals / areaIntNegVals
+      !$omp target teams distribute parallel do collapse(2) if(target: use_device)
       do j=G%jsc,G%jec ; do i=G%isc,G%iec
         array(i,j) = posVals(i,j) + (negScale * negVals(i,j))
       enddo ; enddo
     endif
   endif
   if (present(scaling)) scaling = posScale - negScale
+
+  !$omp target exit data map(delete: posVals, negVals, areaXposVals, areaXnegVals) if(use_device)
 
 end subroutine adjust_area_mean_to_zero
 

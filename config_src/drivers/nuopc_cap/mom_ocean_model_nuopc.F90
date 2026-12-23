@@ -2,6 +2,8 @@
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
 
+#include "do_concurrent_compat.h"
+
 !> Top-level module for the MOM6 ocean model in coupled mode.
 module MOM_ocean_model_nuopc
 
@@ -69,6 +71,10 @@ use MOM_surface_forcing_nuopc, only : surface_forcing_init, convert_IOB_to_fluxe
 use MOM_surface_forcing_nuopc, only : convert_IOB_to_forces, ice_ocn_bnd_type_chksum
 use MOM_surface_forcing_nuopc, only : ice_ocean_boundary_type, surface_forcing_CS
 use MOM_surface_forcing_nuopc, only : forcing_save_restart
+use MOM_surface_forcing_nuopc, only : update_IOB_on_device, unmap_IOB_from_device
+use MOM_surface_forcing_nuopc, only : unmap_cap_forces_from_device, unmap_cap_fluxes_from_device
+use MOM_surface_forcing_nuopc, only : unmap_forcing_CS_from_device
+use MOM_surface_forcing_nuopc, only : begin_cap_forcing_on_device, end_cap_forcing_on_device
 use get_stochy_pattern_mod,  only : write_stoch_restart_ocn
 use stochy_data_mod,         only : stoch_restfile
 use iso_fortran_env,           only : int64
@@ -464,6 +470,9 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, input_restart_fil
   call MOM_wave_interface_init(OS%Time, OS%grid, OS%GV, OS%US, param_file, OS%Waves, OS%diag)
 
   call initialize_ocean_public_type(OS%grid%Domain, Ocean_sfc, OS%diag, OS%coupler_bcs_CSp)
+  ! The surface fields that are exported are found on the device, and kept there between calls.
+  call map_ocean_public_to_device(Ocean_sfc)
+  call map_grid_rotation_to_device(OS%grid)
 
   ! This call can only occur here if the FMS coupler_bc_type variables have been initialized
   ! already.
@@ -568,6 +577,7 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   logical :: do_dyn       ! If true, step the ocean dynamics and transport.
   logical :: do_thermo    ! If true, step the ocean thermodynamics.
   logical :: step_thermo           ! If true, take a thermodynamic step.
+  logical :: use_flux_tmp  ! If true, the new fluxes are set in OS%flux_tmp and accumulated into OS%fluxes.
   integer :: secs, days
   integer :: is, ie, js, je
 
@@ -597,12 +607,17 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   ! Translate Ice_ocean_boundary into fluxes.
   call get_domain_extent(Ocean_sfc%Domain, index_bnds(1), index_bnds(2), index_bnds(3), index_bnds(4))
 
+  ! The ice-ocean boundary fields were just set on the host (by mom_import).
+  call update_IOB_on_device(Ice_ocean_boundary, OS%forcing_CSp)
+
   weight = 1.0
 
   call convert_IOB_to_forces(Ice_ocean_boundary, OS%forces, index_bnds, OS%Time, &
                              OS%grid, OS%US, OS%forcing_CSp)
 
-  if (OS%fluxes%fluxes_used) then
+  ! If the fluxes have not been used since the last call, the new fluxes are accumulated with them.
+  use_flux_tmp = .not.OS%fluxes%fluxes_used
+  if (.not.use_flux_tmp) then
 
     if (do_thermo) &
       call convert_IOB_to_fluxes(Ice_ocean_boundary, OS%fluxes, index_bnds, OS%Time, dt_coupling, &
@@ -625,8 +640,10 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
                           OS%sfc_state, dt_coupling, OS%marine_ice_CSp)
     endif
 
-    ! Fields that exist in both the forcing and mech_forcing types must be copied.
-    call copy_common_forcing_fields(OS%forces, OS%fluxes, OS%grid, skip_pres=.true.)
+    ! Fields that exist in both the forcing and mech_forcing types must be copied.  This copy and the
+    ! derived forcing fields below are found on the device.
+    call begin_cap_forcing_on_device(OS%forces, OS%fluxes)
+    call copy_common_forcing_fields(OS%forces, OS%fluxes, OS%grid, skip_pres=.true., do_offload=.true.)
 
     if (coupler_type_initialized(OS%fluxes%tr_fluxes)) then
       call enable_averages(dt_coupling, OS%Time + Ocean_coupling_time_step, OS%diag) !Is this needed?
@@ -653,17 +670,26 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
                           OS%sfc_state, dt_coupling, OS%marine_ice_CSp)
     endif
 
-    call forcing_accumulate(OS%flux_tmp, OS%forces, OS%fluxes, OS%grid, weight)
+    ! The fluxes are accumulated, and the derived forcing fields below found, on the device.
+    call begin_cap_forcing_on_device(OS%forces, OS%fluxes, OS%flux_tmp)
+    call forcing_accumulate(OS%flux_tmp, OS%forces, OS%fluxes, OS%grid, weight, do_offload=.true.)
     ! Some of the fields that exist in both the forcing and mech_forcing types
     ! (e.g., ustar) are time-averages must be copied back to the forces type.
-    call copy_back_forcing_fields(OS%fluxes, OS%forces, OS%grid)
+    call copy_back_forcing_fields(OS%fluxes, OS%forces, OS%grid, do_offload=.true.)
 
     !weight of the current flux in the running average
     if (coupler_type_initialized(OS%flux_tmp%tr_fluxes)) &
       call MOM_generic_tracer_fluxes_accumulate(OS%flux_tmp, weight)
   endif
-  call set_derived_forcing_fields(OS%forces, OS%fluxes, OS%grid, OS%US, OS%GV%Rho0)
-  call set_net_mass_forcing(OS%fluxes, OS%forces, OS%grid, OS%US)
+  call set_derived_forcing_fields(OS%forces, OS%fluxes, OS%grid, OS%US, OS%GV%Rho0, do_offload=.true.)
+  call set_net_mass_forcing(OS%fluxes, OS%forces, OS%grid, OS%US, do_offload=.true.)
+  if (use_flux_tmp) then
+    call end_cap_forcing_on_device(OS%forces, OS%fluxes, OS%flux_tmp)
+  else
+    call end_cap_forcing_on_device(OS%forces, OS%fluxes)
+  endif
+  ! The forcing arrays that the cap keeps mapped to the device are now current on both the host and
+  ! the device, and the maps of them in step_MOM copy nothing because they are already mapped.
 
   if (OS%use_waves) then
     if (OS%wave_method /= "EFACTOR") then
@@ -869,7 +895,7 @@ end subroutine ocean_model_restart
 
 !> ocean_model_end terminates the model run, saving the ocean state in a restart
 !! and deallocating any data associated with the ocean.
-subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart)
+subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart, Ice_ocean_boundary)
   type(ocean_public_type), intent(inout) :: Ocean_sfc   !< An ocean_public_type structure that is
                                                         !! to be deallocated upon termination.
   type(ocean_state_type),  pointer       :: Ocean_state !< A pointer to the structure containing
@@ -877,9 +903,20 @@ subroutine ocean_model_end(Ocean_sfc, Ocean_state, Time, write_restart)
                                                         !! upon termination.
   type(time_type),         intent(in)    :: Time        !< The model time, used for writing restarts.
   logical,                 intent(in)    :: write_restart !< true => write restart file
+  type(ice_ocean_boundary_type), &
+                 optional, intent(in)    :: Ice_ocean_boundary !< The ice-ocean boundary type that
+                                                        !! update_ocean_model was called with, whose
+                                                        !! arrays are unmapped from the device here.
 
   if (write_restart) call ocean_model_save_restart(Ocean_state, Time)
   call diag_mediator_end(Time, Ocean_state%diag, end_diag_manager=.true.)
+  call unmap_cap_fluxes_from_device(Ocean_state%flux_tmp)
+  call unmap_cap_fluxes_from_device(Ocean_state%fluxes)
+  call unmap_cap_forces_from_device(Ocean_state%forces)
+  if (present(Ice_ocean_boundary)) call unmap_IOB_from_device(Ice_ocean_boundary, Ocean_state%forcing_CSp)
+  call unmap_forcing_CS_from_device(Ocean_state%forcing_CSp)
+  call unmap_ocean_public_from_device(Ocean_sfc)
+  call unmap_grid_rotation_from_device(Ocean_state%grid)
   call MOM_end(Ocean_state%MOM_CSp)
   !$omp target exit data map(delete: Ocean_state%MOM_CSp)
   call unmap_surface_state_from_device(Ocean_state%sfc_state)
@@ -933,6 +970,51 @@ subroutine update_surface_state_on_host(sfc_state)
   !$omp target update if(allocated(sfc_state%taux_shelf)) from(sfc_state%taux_shelf)
   !$omp target update if(allocated(sfc_state%tauy_shelf)) from(sfc_state%tauy_shelf)
 end subroutine update_surface_state_on_host
+
+!> Map the arrays of the ocean public type to the device, with the values they have on the host, and
+!! keep the structure there with these arrays attached until unmap_ocean_public_from_device.
+subroutine map_ocean_public_to_device(Ocean_sfc)
+  type(ocean_public_type), intent(inout) :: Ocean_sfc !< The ocean public type, whose arrays are allocated
+
+  !$omp target enter data map(to: Ocean_sfc)
+  !$omp target enter data map(to: Ocean_sfc%t_surf, Ocean_sfc%s_surf, Ocean_sfc%u_surf, Ocean_sfc%v_surf)
+  !$omp target enter data map(to: Ocean_sfc%sea_lev, Ocean_sfc%frazil, Ocean_sfc%melt_potential)
+  !$omp target enter data map(to: Ocean_sfc%area, Ocean_sfc%OBLD, Ocean_sfc%fco2_ocn)
+end subroutine map_ocean_public_to_device
+
+!> Copy the arrays of the ocean public type from the device to the host.
+subroutine update_ocean_public_on_host(Ocean_sfc)
+  type(ocean_public_type), intent(inout) :: Ocean_sfc !< The ocean public type, mapped to the device
+
+  !$omp target update from(Ocean_sfc%t_surf, Ocean_sfc%s_surf, Ocean_sfc%u_surf, Ocean_sfc%v_surf)
+  !$omp target update from(Ocean_sfc%sea_lev, Ocean_sfc%frazil, Ocean_sfc%melt_potential)
+  !$omp target update from(Ocean_sfc%area, Ocean_sfc%OBLD, Ocean_sfc%fco2_ocn)
+end subroutine update_ocean_public_on_host
+
+!> Remove the ocean public type and its arrays from the device.
+subroutine unmap_ocean_public_from_device(Ocean_sfc)
+  type(ocean_public_type), intent(inout) :: Ocean_sfc !< The ocean public type, mapped to the device
+
+  !$omp target exit data map(delete: Ocean_sfc%area, Ocean_sfc%OBLD, Ocean_sfc%fco2_ocn)
+  !$omp target exit data map(delete: Ocean_sfc%sea_lev, Ocean_sfc%frazil, Ocean_sfc%melt_potential)
+  !$omp target exit data map(delete: Ocean_sfc%t_surf, Ocean_sfc%s_surf, Ocean_sfc%u_surf, Ocean_sfc%v_surf)
+  !$omp target exit data map(delete: Ocean_sfc)
+end subroutine unmap_ocean_public_from_device
+
+!> Map the arrays of the grid that rotate the exported vectors (in mom_export) to the device.  The grid
+!! itself was mapped to the device by MOM.
+subroutine map_grid_rotation_to_device(G)
+  type(ocean_grid_type), intent(inout) :: G !< The ocean's grid structure
+
+  !$omp target enter data map(to: G%cos_rot, G%sin_rot)
+end subroutine map_grid_rotation_to_device
+
+!> Remove the arrays of the grid that rotate the exported vectors from the device.
+subroutine unmap_grid_rotation_from_device(G)
+  type(ocean_grid_type), intent(inout) :: G !< The ocean's grid structure
+
+  !$omp target exit data map(delete: G%cos_rot, G%sin_rot)
+end subroutine unmap_grid_rotation_from_device
 
 !> Remove the arrays of the surface state from the GPU, without copying them back.
 subroutine unmap_surface_state_from_device(sfc_state)
@@ -1054,12 +1136,24 @@ subroutine convert_state_to_ocean_type(sfc_state, Ocean_sfc, G, US, patm, press_
                                                !! ocean depth in m, usually 1/(rho_0*g), in m Pa-1.
   ! Local variables
   real :: IgR0
+  real :: Z_to_m      ! A copy of US%Z_to_m for use on the device [m Z-1 ~> 1]
+  real :: L_to_m      ! A copy of US%L_to_m for use on the device [m L-1 ~> 1]
+  real :: Q_to_J_kg   ! A copy of US%Q_to_J_kg for use on the device [J kg-1 Q-1 ~> 1]
+  real :: RZ_to_kg_m2 ! A copy of US%RZ_to_kg_m2 for use on the device [kg m-2 R-1 Z-1 ~> 1]
+  real :: L_T_to_m_s  ! A copy of US%L_T_to_m_s for use on the device [m s-1 T L-1 ~> 1]
   character(len=48)  :: val_str
   integer :: isc_bnd, iec_bnd, jsc_bnd, jec_bnd
   integer :: i, j, i0, j0, is, ie, js, je
 
+  ! The surface state is current on both the host and the device here, and Ocean_sfc and its arrays
+  ! are kept on the device.  The surface fields are found on the device, except for those that use
+  ! the TEOS-10 conversions and those in branches that OM3 does not use, which are found on the host
+  ! and copied to the device.  The host copies of all of them are made current at the end.
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  Z_to_m = US%Z_to_m ; L_to_m = US%L_to_m ; L_T_to_m_s = US%L_T_to_m_s
+  Q_to_J_kg = US%Q_to_J_kg ; RZ_to_kg_m2 = US%RZ_to_kg_m2
   call pass_vector(sfc_state%u, sfc_state%v, G%Domain)
+  !$omp target update to(sfc_state%u, sfc_state%v)
 
   call get_domain_extent(Ocean_sfc%Domain, isc_bnd, iec_bnd, jsc_bnd, jec_bnd)
   if (present(patm)) then
@@ -1090,50 +1184,54 @@ subroutine convert_state_to_ocean_type(sfc_state, Ocean_sfc, G, US, patm, press_
       Ocean_sfc%s_surf(i,j) = US%S_to_ppt*sfc_state%SSS(i+i0,j+j0)
     enddo ; enddo
   endif
+  !$omp target update to(Ocean_sfc%t_surf, Ocean_sfc%s_surf)
 
   if (present(patm)) then
     do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
       Ocean_sfc%sea_lev(i,j) = US%Z_to_m * sfc_state%sea_lev(i+i0,j+j0) + patm(i,j) * press_to_z
       Ocean_sfc%area(i,j) = US%L_to_m**2 * G%areaT(i+i0,j+j0)
     enddo ; enddo
+    !$omp target update to(Ocean_sfc%sea_lev, Ocean_sfc%area)
   else
-    do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
-      Ocean_sfc%sea_lev(i,j) = US%Z_to_m * sfc_state%sea_lev(i+i0,j+j0)
-      Ocean_sfc%area(i,j) = US%L_to_m**2 * G%areaT(i+i0,j+j0)
-    enddo ; enddo
+    do concurrent (j=jsc_bnd:jec_bnd, i=isc_bnd:iec_bnd)
+      Ocean_sfc%sea_lev(i,j) = Z_to_m * sfc_state%sea_lev(i+i0,j+j0)
+      Ocean_sfc%area(i,j) = L_to_m**2 * G%areaT(i+i0,j+j0)
+    enddo
   endif
 
   if (allocated(sfc_state%frazil)) then
-    do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
-      Ocean_sfc%frazil(i,j) = US%Q_to_J_kg*US%RZ_to_kg_m2 * sfc_state%frazil(i+i0,j+j0)
-    enddo ; enddo
+    do concurrent (j=jsc_bnd:jec_bnd, i=isc_bnd:iec_bnd)
+      Ocean_sfc%frazil(i,j) = Q_to_J_kg*RZ_to_kg_m2 * sfc_state%frazil(i+i0,j+j0)
+    enddo
   endif
 
   if (allocated(sfc_state%melt_potential)) then
-    do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
-      Ocean_sfc%melt_potential(i,j) = US%Q_to_J_kg*US%RZ_to_kg_m2 * sfc_state%melt_potential(i+i0,j+j0)
-    enddo ; enddo
+    do concurrent (j=jsc_bnd:jec_bnd, i=isc_bnd:iec_bnd)
+      Ocean_sfc%melt_potential(i,j) = Q_to_J_kg*RZ_to_kg_m2 * sfc_state%melt_potential(i+i0,j+j0)
+    enddo
   endif
 
   if (allocated(sfc_state%Hml)) then
-    do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
-      Ocean_sfc%OBLD(i,j) = US%Z_to_m * sfc_state%Hml(i+i0,j+j0)
-    enddo ; enddo
+    do concurrent (j=jsc_bnd:jec_bnd, i=isc_bnd:iec_bnd)
+      Ocean_sfc%OBLD(i,j) = Z_to_m * sfc_state%Hml(i+i0,j+j0)
+    enddo
   endif
 
   if (allocated(sfc_state%fco2)) then
+    ! sfc_state%fco2 is only set on the host.
     do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
       Ocean_sfc%fco2_ocn(i,j) = US%RZ_T_to_kg_m2s * sfc_state%fco2(i+i0,j+j0)
     enddo ; enddo
+    !$omp target update to(Ocean_sfc%fco2_ocn)
   endif
 
   if (Ocean_sfc%stagger == AGRID) then
-    do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
-      Ocean_sfc%u_surf(i,j) = G%mask2dT(i+i0,j+j0) * US%L_T_to_m_s * &
+    do concurrent (j=jsc_bnd:jec_bnd, i=isc_bnd:iec_bnd)
+      Ocean_sfc%u_surf(i,j) = G%mask2dT(i+i0,j+j0) * L_T_to_m_s * &
                 0.5*(sfc_state%u(I+i0,j+j0)+sfc_state%u(I-1+i0,j+j0))
-      Ocean_sfc%v_surf(i,j) = G%mask2dT(i+i0,j+j0) * US%L_T_to_m_s * &
+      Ocean_sfc%v_surf(i,j) = G%mask2dT(i+i0,j+j0) * L_T_to_m_s * &
                 0.5*(sfc_state%v(i+i0,J+j0)+sfc_state%v(i+i0,J-1+j0))
-    enddo ; enddo
+    enddo
   elseif (Ocean_sfc%stagger == BGRID_NE) then
     do j=jsc_bnd,jec_bnd ; do i=isc_bnd,iec_bnd
       Ocean_sfc%u_surf(i,j) = G%mask2dBu(I+i0,J+j0) * US%L_T_to_m_s * &
@@ -1151,6 +1249,11 @@ subroutine convert_state_to_ocean_type(sfc_state, Ocean_sfc, G, US, patm, press_
     call MOM_error(FATAL, "convert_state_to_ocean_type: "//&
       "Ocean_sfc%stagger has the unrecognized value of "//trim(val_str))
   endif
+  if (Ocean_sfc%stagger /= AGRID) then
+    !$omp target update to(Ocean_sfc%u_surf, Ocean_sfc%v_surf)
+  endif
+
+  call update_ocean_public_on_host(Ocean_sfc)
 
   if (coupler_type_initialized(sfc_state%tr_fields)) then
     if (.not.coupler_type_initialized(Ocean_sfc%fields)) then
@@ -1340,15 +1443,20 @@ subroutine get_ocean_mask(OS, omask)
                                                 !! for exposed ocean and 0 for land or ice shelf.
 
   ! Local variables
+  type(ocean_grid_type), pointer :: G => NULL() ! The ocean's grid structure
   real, allocatable :: frac_shelf(:,:) ! The fractional ice shelf coverage of each cell [nondim]
   logical :: is_shelf_partial ! True if any ocean cell is partially covered by an ice shelf
   integer :: i, j, is, ie, js, je
 
-  is = OS%grid%isc ; ie = OS%grid%iec ; js = OS%grid%jsc ; je = OS%grid%jec
+  G => OS%grid
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
 
-  do j=js,je ; do i=is,ie
-    omask(i-is+1,j-js+1) = nint(OS%grid%mask2dT(i,j))
-  enddo ; enddo
+  ! The mask is found on the device, where the grid is, and copied to the host.
+  !$omp target enter data map(alloc: omask)
+  do concurrent (j=js:je, i=is:ie)
+    omask(i-is+1,j-js+1) = nint(G%mask2dT(i,j))
+  enddo
+  !$omp target exit data map(from: omask)
 
   if (OS%use_ice_shelf) then
     ! Query the ice shelf directly, as fluxes%frac_shelf_h can also include the area of icebergs.
