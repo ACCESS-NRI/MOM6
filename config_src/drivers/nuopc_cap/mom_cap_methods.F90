@@ -713,6 +713,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   integer                         :: idg_offset, jdg_offset ! The offsets of the global from the local indices
   type(ESMF_StateItem_Flag)       :: itemFlag
   integer           , allocatable :: omask(:,:)
+  real(ESMF_KIND_R8), allocatable :: rmask(:,:)
   real(ESMF_KIND_R8), allocatable :: melt_potential(:,:)
   real(ESMF_KIND_R8), allocatable :: ocz(:,:), ocm(:,:)
   real(ESMF_KIND_R8), allocatable :: ocz_rot(:,:), ocm_rot(:,:)
@@ -747,23 +748,31 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   ! -------
 
   allocate(omask(isc:iec, jsc:jec))
+  allocate(rmask(isc:iec, jsc:jec))
   call get_ocean_mask(ocean_state, omask)
+  !$omp target enter data map(to: omask) map(alloc: rmask)
+  do concurrent (j=jsc:jec, i=isc:iec)
+    rmask(i,j) = real(omask(i,j), ESMF_KIND_R8)
+  enddo
 
-  call State_SetExport(exportState, 'So_omask', isc, iec, jsc, jec, real(omask, ESMF_KIND_R8), ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_omask', isc, iec, jsc, jec, rmask, ocean_grid, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
-  deallocate(omask)
+  !$omp target exit data map(delete: omask, rmask)
+  deallocate(omask, rmask)
 
   ! -------
   ! Sea surface temperature
   ! -------
-  call State_SetExport(exportState, 'So_t', isc, iec, jsc, jec, ocean_public%t_surf, ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_t', isc, iec, jsc, jec, ocean_public%t_surf, ocean_grid, &
+       do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! -------
   ! Sea surface salinity
   ! -------
-  call State_SetExport(exportState, 'So_s', isc, iec, jsc, jec, ocean_public%s_surf, ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_s', isc, iec, jsc, jec, ocean_public%s_surf, ocean_grid, &
+       do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! -------
@@ -773,8 +782,8 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   ! rotate ocn current from tripolar grid back to lat/lon grid x,y => latlon (CCW)
   ! "ocean_grid" has halos and uses local indexing.
 
-  ! The exported fields are found on the device, where ocean_public and the grid are kept, and copied
-  ! to the host for export.
+  ! The exported fields are found on the device, where ocean_public and the grid are kept, and
+  ! State_SetExport copies them to the host.
   ioff = ocean_grid%isc - isc ; joff = ocean_grid%jsc - jsc
 
   allocate(ocz(isc:iec, jsc:jec))
@@ -791,15 +800,14 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
     ocz_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocz(i,j) + ocean_grid%sin_rot(ig,jg)*ocm(i,j)
     ocm_rot(i,j) = ocean_grid%cos_rot(ig,jg)*ocm(i,j) - ocean_grid%sin_rot(ig,jg)*ocz(i,j)
   enddo
-  !$omp target exit data map(delete: ocz, ocm)
-  !$omp target exit data map(from: ocz_rot, ocm_rot)
 
-  call State_SetExport(exportState, 'So_u', isc, iec, jsc, jec, ocz_rot, ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_u', isc, iec, jsc, jec, ocz_rot, ocean_grid, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
-  call State_SetExport(exportState, 'So_v', isc, iec, jsc, jec, ocm_rot, ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_v', isc, iec, jsc, jec, ocm_rot, ocean_grid, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
+  !$omp target exit data map(delete: ocz, ocm, ocz_rot, ocm_rot)
   deallocate(ocz, ocm, ocz_rot, ocm_rot)
 
   ! -------
@@ -808,7 +816,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   call ESMF_StateGet(exportState, 'So_bldepth', itemFlag, rc=rc)
   if (itemFlag /= ESMF_STATEITEM_NOTFOUND) then
     call State_SetExport(exportState, 'So_bldepth', isc, iec, jsc, jec, &
-         ocean_public%obld, ocean_grid, rc=rc)
+         ocean_public%obld, ocean_grid, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -829,12 +837,12 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
       if (melt_potential(i,j) > 0.0) melt_potential(i,j) = 0.0
     endif
   enddo
-  !$omp target exit data map(from: melt_potential)
 
   call State_SetExport(exportState, 'Fioo_q', isc, iec, jsc, jec, &
-       melt_potential, ocean_grid, areacor=mod2med_areacor, rc=rc)
+       melt_potential, ocean_grid, areacor=mod2med_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
+  !$omp target exit data map(delete: melt_potential)
   deallocate(melt_potential)
 
   ! -------
@@ -843,7 +851,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   call ESMF_StateGet(exportState, 'sea_level', itemFlag, rc=rc)
   if (itemFlag /= ESMF_STATEITEM_NOTFOUND) then
     call State_SetExport(exportState, 'sea_level', &
-         isc, iec, jsc, jec, ocean_public%sea_lev, ocean_grid, rc=rc)
+         isc, iec, jsc, jec, ocean_public%sea_lev, ocean_grid, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -941,13 +949,11 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
     dhdx_rot(i,j) = ocean_grid%cos_rot(ig,jg)*dhdx(i,j) + ocean_grid%sin_rot(ig,jg)*dhdy(i,j)
     dhdy_rot(i,j) = ocean_grid%cos_rot(ig,jg)*dhdy(i,j) - ocean_grid%sin_rot(ig,jg)*dhdx(i,j)
   enddo
-  !$omp target exit data map(delete: ssh, dhdx, dhdy)
-  !$omp target exit data map(from: dhdx_rot, dhdy_rot)
 
-  call State_SetExport(exportState, 'So_dhdx', isc, iec, jsc, jec, dhdx_rot, ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_dhdx', isc, iec, jsc, jec, dhdx_rot, ocean_grid, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
-  call State_SetExport(exportState, 'So_dhdy', isc, iec, jsc, jec, dhdy_rot, ocean_grid, rc=rc)
+  call State_SetExport(exportState, 'So_dhdy', isc, iec, jsc, jec, dhdy_rot, ocean_grid, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! -------
@@ -960,6 +966,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
+  !$omp target exit data map(delete: ssh, dhdx, dhdy, dhdx_rot, dhdy_rot)
   deallocate(ssh, dhdx, dhdy, dhdx_rot, dhdy_rot)
 
 end subroutine mom_export
@@ -1202,7 +1209,7 @@ subroutine State_GetImport_3d(state, fldname, isc, iec, jsc, jec, lbd, ubd, outp
 end subroutine State_GetImport_3d
 
 !> Map input array to export state
-subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid, areacor, rc)
+subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid, areacor, do_offload, rc)
   type(ESMF_State)      , intent(inout) :: state   !< ESMF state
   character(len=*)      , intent(in)    :: fldname !< Field name
   integer             , intent(in)      :: isc     !< The start i-index of cell centers within
@@ -1217,22 +1224,31 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
   type(ocean_grid_type) , intent(in)    :: ocean_grid !< Ocean horizontal grid
   real (ESMF_KIND_R8), optional,  intent(in) :: areacor(:) !< flux area correction factors
                                                            !! applicable to meshes
+  logical,            optional,  intent(in) :: do_offload !< If true, input is present on the device, as
+                                                           !! must be areacor if it is present, and the
+                                                           !! field is found there and copied to the host.
+                                                           !! The default is false.
   integer               , intent(out)   :: rc         !< Return code
 
   ! local variables
   type(ESMF_StateItem_Flag)     :: itemFlag
   integer                       :: n, i, j, k, i1, j1, ig,jg
   integer                       :: lbnd1,lbnd2
+  integer                       :: ni, npts   ! The number of points in the i-direction and in total
+  integer                       :: ioff, joff ! The offsets of the local from the global indices
+  logical                       :: use_device ! If true, the field is found on the device
   real(ESMF_KIND_R8), pointer   :: dataPtr1d(:)
   real(ESMF_KIND_R8), pointer   :: dataPtr2d(:,:)
   character(len=*)  , parameter :: subname='(MOM_cap_methods:state_setexport)'
   ! ----------------------------------------------
 
   rc = ESMF_SUCCESS
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
 
   ! Indexing notes:
   ! input array from "ocean_public" uses local indexing without halos
   ! mask from "ocean_grid" uses local indexing with halos
+  ioff = ocean_grid%isc - isc ; joff = ocean_grid%jsc - jsc
 
   call ESMF_StateGet(State, trim(fldname), itemFlag, rc=rc)
   if (itemFlag /= ESMF_STATEITEM_NOTFOUND) then
@@ -1242,16 +1258,18 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
       call state_getfldptr(state, trim(fldname), dataptr1d, rc)
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
-      n = 0
-      do j = jsc, jec
-        jg = j + ocean_grid%jsc - jsc
-        do i = isc, iec
-          ig = i + ocean_grid%isc - isc
-          n = n+1
-          dataPtr1d(n) = input(i,j) * ocean_grid%mask2dT(ig,jg)
-        enddo
-      enddo
+      ni = iec - isc + 1
+      npts = ni * (jec - jsc + 1)
+      !$omp target enter data map(to: dataPtr1d) if(use_device)
+      !$omp target teams distribute parallel do collapse(2) private(n, ig, jg) if(target: use_device)
+      do j = jsc, jec ; do i = isc, iec
+        jg = j + joff
+        ig = i + ioff
+        n = (j-jsc)*ni + (i-isc) + 1
+        dataPtr1d(n) = input(i,j) * ocean_grid%mask2dT(ig,jg)
+      enddo ; enddo
       if (present(areacor)) then
+        !$omp target teams distribute parallel do if(target: use_device)
         do n = 1,(size(dataPtr1d))
           dataPtr1d(n) = dataPtr1d(n) * areacor(n)
         enddo
@@ -1259,10 +1277,12 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
 
       ! if a maskmap is provided, set exports of all eliminated cells to zero.
       if (associated(ocean_grid%Domain%maskmap)) then
-        do k = n+1, size(dataPtr1d)
+        !$omp target teams distribute parallel do if(target: use_device)
+        do k = npts+1, size(dataPtr1d)
           dataPtr1d(k) = 0.0
         enddo
       endif
+      !$omp target exit data map(from: dataPtr1d) if(use_device)
 
     else if (geomtype == ESMF_GEOMTYPE_GRID) then
 
@@ -1272,15 +1292,16 @@ subroutine State_SetExport(state, fldname, isc, iec, jsc, jec, input, ocean_grid
       lbnd1 = lbound(dataPtr2d,1)
       lbnd2 = lbound(dataPtr2d,2)
 
-      do j = jsc, jec
+      !$omp target enter data map(to: dataPtr2d) if(use_device)
+      !$omp target teams distribute parallel do collapse(2) private(i1, j1, ig, jg) if(target: use_device)
+      do j = jsc, jec ; do i = isc, iec
         j1 = j + lbnd2 - jsc
-        jg = j + ocean_grid%jsc - jsc
-        do i = isc, iec
-          i1 = i + lbnd1 - isc
-          ig = i + ocean_grid%isc - isc
-          dataPtr2d(i1,j1)  = input(i,j) * ocean_grid%mask2dT(ig,jg)
-        enddo
-      enddo
+        jg = j + joff
+        i1 = i + lbnd1 - isc
+        ig = i + ioff
+        dataPtr2d(i1,j1)  = input(i,j) * ocean_grid%mask2dT(ig,jg)
+      enddo ; enddo
+      !$omp target exit data map(from: dataPtr2d) if(use_device)
 
     endif
 
