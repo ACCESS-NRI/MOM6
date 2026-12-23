@@ -1274,10 +1274,6 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
 
   ! Accumulate the surface fluxes for assessing conservation
   if (do_thermo .and. fluxes%fluxes_used) then
-    !$omp target update from(sfc_state%SST) &
-    !$omp   if(.not.associated(fluxes%heat_content_evap) .and. &
-    !$omp      .not.(associated(CS%tv%TempxPme) .and. &
-    !$omp      associated(fluxes%evap)))
     call accumulate_net_input(fluxes, sfc_state, CS%tv, fluxes%dt_buoy_accum, &
                               G, US, CS%sum_output_CSp)
   endif
