@@ -24,6 +24,7 @@ use MOM_diag_remap,       only : vertically_reintegrate_diag_field, vertically_i
 use MOM_diag_remap,       only : horizontally_average_diag_field, diag_remap_get_axes_info
 use MOM_diag_remap,       only : diag_remap_configure_axes, diag_remap_axes_configured
 use MOM_diag_remap,       only : diag_remap_diag_registration_closed, diag_remap_set_active
+use MOM_diag_remap,       only : diag_remap_uses_blocks, diag_remap_fields_use_blocks
 use MOM_EOS,              only : EOS_type
 use MOM_error_handler,    only : MOM_error, FATAL, WARNING, is_root_pe, assert, callTree_showQuery
 use MOM_error_handler,    only : callTree_enter, callTree_leave, callTree_waypoint
@@ -543,6 +544,8 @@ subroutine set_axes_info(G, GV, US, param_file, diag_cs, set_vertical)
     ! Allocate these arrays since the size of the diagnostic array is now known
     allocate(diag_cs%diag_remap_cs(i)%h(G%isd:G%ied,G%jsd:G%jed, diag_cs%diag_remap_cs(i)%nz))
     allocate(diag_cs%diag_remap_cs(i)%h_extensive(G%isd:G%ied,G%jsd:G%jed, diag_cs%diag_remap_cs(i)%nz))
+    ! diag_remap_end unmaps h when it deallocates it, which happens early for coordinates that are not used.
+    !$omp target enter data map(alloc: diag_cs%diag_remap_cs(i)%h, diag_cs%diag_remap_cs(i)%h_extensive)
 
     ! This vertical coordinate has been configured so can be used.
     if (diag_remap_axes_configured(diag_cs%diag_remap_cs(i))) then
@@ -896,6 +899,10 @@ subroutine set_masks_for_axes(G, diag_cs)
         if (h_axes%mask3d(i,j,k) + h_axes%mask3d(i+1,j+1,k) + &
             h_axes%mask3d(i+1,j,k) + h_axes%mask3d(i,j+1,k) > 0.) axes%mask3d(I,J,k) = 1.
       enddo ; enddo ; enddo
+
+      ! The layer masks are used by the remapping and posting of fields on the device.
+      !$omp target enter data map(to: diag_cs%remap_axesTL(c)%mask3d, diag_cs%remap_axesCuL(c)%mask3d, &
+      !$omp                           diag_cs%remap_axesCvL(c)%mask3d, diag_cs%remap_axesBL(c)%mask3d)
     endif
   enddo
 
@@ -1674,6 +1681,7 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
   type(diag_type), pointer :: diag => null()
   logical :: dev        ! True if the data are posted from the device
   logical :: need_host  ! True if a variant of this diagnostic needs the data on the host
+  logical :: dev_post   ! True if a remapped variant is remapped and sent to the diag manager on the device
   real, dimension(:,:,:), allocatable :: remapped_field !< The vertically remapped diagnostic [A ~> a]
   logical :: staggered_in_x, staggered_in_y, dz_diag_needed, dz_begin_needed
   real, dimension(:,:,:), pointer :: h_diag => NULL() !< A pointer to the thickness to use for vertically
@@ -1712,12 +1720,16 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
 
   dev = .false. ; if (present(on_device)) dev = on_device
   if (dev) then
-    ! Remapped variants and variants that are processed on the host need the host copy of the data.
+    ! Interpolated variants, remapped variants that are not done in blocks and variants that are processed
+    ! on the host need the host copy of the data.
     need_host = diag_cs%diag_as_chksum
     diag => diag_cs%diags(diag_field_id)
     do while (associated(diag))
-      if (diag%axes%needs_remapping .or. diag%axes%needs_interpolating .or. &
-          (diag%v_extensive .and. .not.diag%axes%is_native)) need_host = .true.
+      if (diag%axes%needs_interpolating) need_host = .true.
+      if (diag%axes%needs_remapping .or. (diag%v_extensive .and. .not.diag%axes%is_native)) then
+        if (.not.diag_remap_fields_use_blocks(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number))) &
+          need_host = .true.
+      endif
       if (host_only_variant(diag, is_static, diag_cs)) need_host = .true.
       diag => diag%next
     enddo
@@ -1748,28 +1760,33 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
       endif
 
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      dev_post = remap_post_on_device(diag, is_static, diag_cs, dev)
       allocate(remapped_field(size(field,1), size(field,2), diag%axes%nz))
+      !$omp target enter data map(alloc: remapped_field) if(dev_post)
       if (diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%Z_based_coord) then
         call vertically_reintegrate_diag_field(                                    &
                 diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), diag_cs%G, &
                 diag_cs%dz_begin, diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%h_extensive, &
-                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, &
+                on_device=dev)
       else
         call vertically_reintegrate_diag_field(                                    &
                 diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), diag_cs%G, &
                 diag_cs%h_begin, diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%h_extensive, &
-                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                diag_cs%OBC_u, diag_cs%OBC_v, staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, &
+                on_device=dev)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
       if (associated(diag%axes%mask3d)) then
         ! Since 3d masks do not vary in the vertical, just use as much as is
         ! needed.
         call post_data_3d_low(diag, remapped_field, diag_cs, is_static, &
-                              mask=diag%axes%mask3d)
+                              mask=diag%axes%mask3d, on_device=dev_post)
       else
-        call post_data_3d_low(diag, remapped_field, diag_cs, is_static)
+        call post_data_3d_low(diag, remapped_field, diag_cs, is_static, on_device=dev_post)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      !$omp target exit data map(delete: remapped_field) if(dev_post)
       deallocate(remapped_field)
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
     elseif (diag%axes%needs_remapping) then
@@ -1779,26 +1796,29 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
       endif
 
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      dev_post = remap_post_on_device(diag, is_static, diag_cs, dev)
       allocate(remapped_field(size(field,1), size(field,2), diag%axes%nz))
+      !$omp target enter data map(alloc: remapped_field) if(dev_post)
       if (diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number)%Z_based_coord) then
         call diag_remap_do_remap(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
-                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, on_device=dev)
       else
         call diag_remap_do_remap(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number), &
                 diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, diag_cs%OBC_u, diag_cs%OBC_v, &
-                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field)
+                staggered_in_x, staggered_in_y, diag%axes%mask3d, field, remapped_field, on_device=dev)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
       if (associated(diag%axes%mask3d)) then
         ! Since 3d masks do not vary in the vertical, just use as much as is
         ! needed.
         call post_data_3d_low(diag, remapped_field, diag_cs, is_static, &
-                              mask=diag%axes%mask3d)
+                              mask=diag%axes%mask3d, on_device=dev_post)
       else
-        call post_data_3d_low(diag, remapped_field, diag_cs, is_static)
+        call post_data_3d_low(diag, remapped_field, diag_cs, is_static, on_device=dev_post)
       endif
       if (id_clock_diag_remap>0) call cpu_clock_begin(id_clock_diag_remap)
+      !$omp target exit data map(delete: remapped_field) if(dev_post)
       deallocate(remapped_field)
       if (id_clock_diag_remap>0) call cpu_clock_end(id_clock_diag_remap)
     elseif (diag%axes%needs_interpolating) then
@@ -1840,6 +1860,20 @@ subroutine post_data_3d(diag_field_id, field, diag_cs, is_static, mask, alt_h, o
     call callTree_leave("post_data_3d("//trim(diag_cs%diags(diag_field_id)%debug_str)//")")
 
 end subroutine post_data_3d
+
+!> Returns true if a remapped or reintegrated variant of a field that is posted from the device
+!! is remapped in blocks and sent to the diag manager from the device.
+logical function remap_post_on_device(diag, is_static, diag_cs, on_device)
+  type(diag_type),   intent(in) :: diag      !< A structure describing the diagnostic variant
+  logical, optional, intent(in) :: is_static !< If true, this is a static field that is always offered.
+  type(diag_ctrl),   intent(in) :: diag_cs   !< Structure used to regulate diagnostic output
+  logical,           intent(in) :: on_device !< If true, the field is posted from the device
+
+  remap_post_on_device = .false.
+  if (.not.on_device) return
+  if (.not.diag_remap_fields_use_blocks(diag_cs%diag_remap_cs(diag%axes%vertical_coordinate_number))) return
+  remap_post_on_device = .not.host_only_variant(diag, is_static, diag_cs) .and. .not.diag_cs%diag_as_chksum
+end function remap_post_on_device
 
 !> Make a real 3-d array diagnostic available for averaging or output
 !! using a diag_type instead of an integer id.
@@ -3678,12 +3712,15 @@ subroutine diag_mediator_init(G, GV, US, nz, param_file, diag_cs, doc_file_dir)
   diag_cs%tv => null()
 
   allocate(diag_cs%h_begin(G%isd:G%ied,G%jsd:G%jed,nz))
+  !$omp target enter data map(alloc: diag_cs%h_begin)
   if (dz_diag_needed) allocate(diag_cs%dz_begin(G%isd:G%ied,G%jsd:G%jed,nz))
+  !$omp target enter data map(alloc: diag_cs%dz_begin) if(dz_diag_needed)
 #if defined(DEBUG) || defined(__DO_SAFETY_CHECKS__)
   allocate(diag_cs%h_old(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
 #endif
   allocate(diag_cs%OBC_u(G%IsdB:G%IedB,G%jsd:G%jed), source=0)
   allocate(diag_cs%OBC_v(G%isd:G%ied,G%JsdB:G%JedB), source=0)
+  !$omp target enter data map(to: diag_cs%OBC_u, diag_cs%OBC_v)
 
   diag_cs%is = G%isc - (G%isd-1) ; diag_cs%ie = G%iec - (G%isd-1)
   diag_cs%js = G%jsc - (G%jsd-1) ; diag_cs%je = G%jec - (G%jsd-1)
@@ -3872,6 +3909,7 @@ subroutine diag_mediator_set_OBC_info(G, OBC_seg_u, OBC_seg_v, diag_cs)
     if (OBC_seg_v(i,J) > 0) diag_cs%OBC_v(i,J) = 1
     if (OBC_seg_v(i,J) < 0) diag_cs%OBC_v(i,J) = -1
   enddo ; enddo
+  !$omp target update to(diag_cs%OBC_u, diag_cs%OBC_v)
 
 end subroutine diag_mediator_set_OBC_info
 
@@ -3919,6 +3957,7 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   real, dimension(:,:,:), pointer :: S_diag => NULL() ! The layer salinities for diagnostics [S ~> ppt]
   real, dimension(:,:,:), pointer :: SpV_diag => NULL() ! The layer specific volumes for diagnostics [R-1 ~> m3 kg-1]
   logical :: copy_h, copy_TS, copy_SpV ! Which device fields to copy to the host
+  logical :: on_device ! If true, the device copies of the state are current
   real, dimension(diag_cs%G%isd:diag_cS%G%ied, diag_cs%G%jsd:diag_cS%G%jed, diag_cs%GV%ke) :: &
     dz_diag     ! Layer vertical extents for remapping [Z ~> m]
   logical :: update_intensive_local, update_extensive_local, dz_diag_needed
@@ -3967,10 +4006,13 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
   !   Callers opt in only where the device copies are the newer ones, because h is always on the device.
   ! A field that is not on the device is not copied.  Remove state_on_device once this routine is ported.
   copy_h = .false. ; copy_TS = .false. ; copy_SpV = .false.
+  on_device = .false. ; if (present(state_on_device)) on_device = state_on_device
   if (present(state_on_device)) then ; if (state_on_device) then
     do m=1,diag_cs%num_diag_coords ; if (diag_remap_axes_configured(diag_cs%diag_remap_cs(m))) then
       copy_h = .true.
-      if (diag_cs%diag_remap_cs(m)%vertical_coord == coordinateMode('RHO')) copy_TS = .true.
+      ! The grids that are built on the device only need the thicknesses on the host, for the field remapping.
+      if ((diag_cs%diag_remap_cs(m)%vertical_coord == coordinateMode('RHO')) .and. &
+          .not.diag_remap_uses_blocks(diag_cs%diag_remap_cs(m))) copy_TS = .true.
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) copy_SpV = .true.
     endif ; enddo
   endif ; endif
@@ -4003,23 +4045,25 @@ subroutine diag_update_remap_grids(diag_cs, alt_h, alt_T, alt_S, update_intensiv
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h, on_device=on_device)
       else
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h, on_device=on_device)
       endif
     enddo
   endif
   if (update_extensive_local) then
     if (diag_cs%num_diag_coords > 0) diag_cs%h_begin(:,:,:) = diag_cs%h(:,:,:)
     if (dz_diag_needed) diag_cs%dz_begin(:,:,:) = dz_diag(:,:,:)
+    !$omp target update to(diag_cs%h_begin) if(diag_cs%num_diag_coords > 0)
+    !$omp target update to(diag_cs%dz_begin) if(dz_diag_needed)
     do m=1, diag_cs%num_diag_coords
       if (diag_cs%diag_remap_cs(m)%Z_based_coord) then
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, dz_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive, on_device=on_device)
       else
         call diag_remap_update(diag_cs%diag_remap_cs(m), diag_cs%G, diag_cs%GV, diag_cs%US, h_diag, T_diag, S_diag, &
-                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive)
+                               diag_cs%eqn_of_state, diag_cs%diag_remap_cs(m)%h_extensive, on_device=on_device)
       endif
     enddo
   endif
@@ -4159,8 +4203,10 @@ subroutine diag_mediator_end(time, diag_CS, end_diag_manager)
   deallocate(diag_cs%diags)
 
   do i=1, diag_cs%num_diag_coords
+    !$omp target exit data map(delete: diag_cs%diag_remap_cs(i)%h_extensive)
     call diag_remap_end(diag_cs%diag_remap_cs(i))
   enddo
+  !$omp target exit data map(delete: diag_cs%h_begin, diag_cs%dz_begin, diag_cs%OBC_u, diag_cs%OBC_v)
 
   call diag_grid_storage_end(diag_cs%diag_grid_temp)
   if (associated(diag_cs%mask3dTL)) then
@@ -4211,6 +4257,8 @@ subroutine diag_mediator_end(time, diag_CS, end_diag_manager)
 
   ! axes_grp masks may point to diag_cs masks, so do these after mask dealloc
   do i=1, diag_cs%num_diag_coords
+    !$omp target exit data map(delete: diag_cs%remap_axesTL(i)%mask3d, diag_cs%remap_axesCuL(i)%mask3d, &
+    !$omp                              diag_cs%remap_axesCvL(i)%mask3d, diag_cs%remap_axesBL(i)%mask3d)
     call axes_grp_end(diag_cs%remap_axesZL(i))
     call axes_grp_end(diag_cs%remap_axesZi(i))
     call axes_grp_end(diag_cs%remap_axesTL(i))
@@ -4445,6 +4493,7 @@ subroutine diag_copy_storage_to_diag(diag, grid_storage)
   do m = 1,grid_storage%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
       diag%diag_remap_cs(m)%h(:,:,:) = grid_storage%diag_grids(m)%h(:,:,:)
+    !$omp target update to(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_copy_storage_to_diag
@@ -4478,6 +4527,7 @@ subroutine diag_restore_grids(diag)
   do m = 1,diag%num_diag_coords
     if (diag%diag_remap_cs(m)%nz > 0) &
       diag%diag_remap_cs(m)%h(:,:,:) = diag%diag_grid_temp%diag_grids(m)%h(:,:,:)
+    !$omp target update to(diag%diag_remap_cs(m)%h) if(diag%diag_remap_cs(m)%nz > 0)
   enddo
 
 end subroutine diag_restore_grids

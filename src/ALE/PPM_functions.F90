@@ -1,6 +1,7 @@
 ! This file is part of MOM6, the Modular Ocean Model version 6.
 ! See the LICENSE file for licensing information.
 ! SPDX-License-Identifier: Apache-2.0
+#include "do_concurrent_compat.h"
 
 !> Provides functions used with the Piecewise-Parabolic-Method in the vertical ALE algorithm.
 module PPM_functions
@@ -12,10 +13,12 @@ module PPM_functions
 !!       optimization independent results.
 
 use regrid_edge_values, only : bound_edge_values, check_discontinuous_edge_values
+use regrid_edge_values, only : bound_edge_values_block, check_discontinuous_edge_values_block
 
 implicit none ; private
 
 public PPM_reconstruction, PPM_boundary_extrapolation, PPM_monotonicity
+public PPM_reconstruction_block
 
 contains
 
@@ -50,6 +53,51 @@ subroutine PPM_reconstruction( N, h, u, edge_values, ppoly_coef, h_neglect, answ
   enddo
 
 end subroutine PPM_reconstruction
+
+!> Builds quadratic polynomials coefficients from cell mean and edge values for a block of columns
+!! that each have their own number of cells, as in PPM_reconstruction.
+subroutine PPM_reconstruction_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_values, &
+                                    nc, ppoly_coef, h_neglect, answer_date)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)    !< True for the columns to work on
+  integer, intent(in)    :: nk                !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)       !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max             !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: h(nib,njb,nk)     !< Cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)     !< Cell averages in arbitrary coordinates [A]
+  real,    intent(inout) :: edge_values(nib,njb,nk,2) !< Edge values [A]
+  integer, intent(in)    :: nc                !< The number of coefficients in ppoly_coef, at least 3
+  real,    intent(inout) :: ppoly_coef(nib,njb,nk,nc) !< Polynomial coefficients, mainly [A]
+  real,    intent(in)    :: h_neglect         !< A negligibly small width [H]
+  integer, optional, intent(in) :: answer_date !< The vintage of the expressions to use
+
+  ! Local variables
+  real    :: edge_l, edge_r ! Edge values (left and right) [A]
+  integer :: ii, jj, k
+
+  ! PPM limiter
+  call PPM_limiter_standard_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_values, &
+                                  h_neglect, answer_date=answer_date)
+
+  ! Masked stores are slow on some CPUs, so the coefficients are set to 0 where they are not used.
+  do concurrent (k=1:n0max, jj=1:jje, ii=1:iie) DO_LOCALITY(local(edge_l, edge_r))
+    if (do_ij(ii,jj) .and. (k <= n0(ii,jj))) then
+      edge_l = edge_values(ii,jj,k,1)
+      edge_r = edge_values(ii,jj,k,2)
+
+      ! Store polynomial coefficients
+      ppoly_coef(ii,jj,k,1) = edge_l
+      ppoly_coef(ii,jj,k,2) = 4.0 * ( u(ii,jj,k) - edge_l ) + 2.0 * ( u(ii,jj,k) - edge_r )
+      ppoly_coef(ii,jj,k,3) = 3.0 * ( ( edge_r - u(ii,jj,k) ) + ( edge_l - u(ii,jj,k) ) )
+    else
+      ppoly_coef(ii,jj,k,1) = 0.0 ; ppoly_coef(ii,jj,k,2) = 0.0 ; ppoly_coef(ii,jj,k,3) = 0.0
+    endif
+  enddo
+
+end subroutine PPM_reconstruction_block
 
 !> Adjusts edge values using the standard PPM limiter (Colella & Woodward, JCP 1984)
 !! after first checking that the edge values are bounded by neighbors cell averages
@@ -121,6 +169,89 @@ subroutine PPM_limiter_standard( N, h, u, edge_values, h_neglect, answer_date )
   edge_values(N,:) = u(N)
 
 end subroutine PPM_limiter_standard
+
+!> Adjusts edge values using the standard PPM limiter for a block of columns that each have their
+!! own number of cells, as in PPM_limiter_standard.
+subroutine PPM_limiter_standard_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_values, &
+                                      h_neglect, answer_date)
+  integer, intent(in)    :: nib  !< The first dimension of the block arrays
+  integer, intent(in)    :: njb  !< The second dimension of the block arrays
+  integer, intent(in)    :: iie  !< The number of columns of this block in the first dimension
+  integer, intent(in)    :: jje  !< The number of columns of this block in the second dimension
+  logical, intent(in)    :: do_ij(nib,njb)    !< True for the columns to work on
+  integer, intent(in)    :: nk                !< The third dimension of the block arrays
+  integer, intent(in)    :: n0(nib,njb)       !< The number of cells in each column, at most nk
+  integer, intent(in)    :: n0max             !< The largest n0 of the columns being worked on
+  real,    intent(in)    :: h(nib,njb,nk)     !< cell widths [H]
+  real,    intent(in)    :: u(nib,njb,nk)     !< cell average properties [A]
+  real,    intent(inout) :: edge_values(nib,njb,nk,2) !< Potentially modified edge values [A]
+  real,    intent(in)    :: h_neglect         !< A negligibly small width [H]
+  integer, optional, intent(in) :: answer_date !< The vintage of the expressions to use
+
+  ! Local variables
+  real    :: u_l, u_c, u_r  ! Cell averages (left, center and right) [A]
+  real    :: edge_l, edge_r ! Edge values (left and right) [A]
+  real    :: expr1, expr2   ! Temporary expressions [A2]
+  integer :: ii, jj, k
+
+  ! Bound edge values
+  call bound_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, h, u, edge_values, &
+                               h_neglect, answer_date=answer_date)
+
+  ! Make discontinuous edge values monotonic
+  call check_discontinuous_edge_values_block(nib, njb, iie, jje, do_ij, nk, n0, n0max, u, edge_values)
+
+  ! Loop on interior cells to apply the standard
+  ! PPM limiter (Colella & Woodward, JCP 84)
+  if (n0max > 2) then ; do concurrent (k=2:n0max-1, jj=1:jje, ii=1:iie) &
+      DO_LOCALITY(local(u_l, u_c, u_r, edge_l, edge_r, expr1, expr2))
+
+    ! Get cell averages
+    u_l = u(ii,jj,k-1)
+    u_c = u(ii,jj,k)
+    u_r = u(ii,jj,k+1)
+
+    edge_l = edge_values(ii,jj,k,1)
+    edge_r = edge_values(ii,jj,k,2)
+
+    if (do_ij(ii,jj) .and. (k < n0(ii,jj))) then
+      if ( (u_r - u_c)*(u_c - u_l) <= 0.0) then
+        ! Flatten extremum
+        edge_l = u_c
+        edge_r = u_c
+      else
+        expr1 = 3.0 * (edge_r - edge_l) * ( (u_c - edge_l) + (u_c - edge_r))
+        expr2 = (edge_r - edge_l) * (edge_r - edge_l)
+        if ( expr1 > expr2 ) then
+          ! Place extremum at right edge of cell by adjusting left edge value
+          edge_l = u_c + 2.0 * ( u_c - edge_r )
+          edge_l = max( min( edge_l, max(u_l, u_c) ), min(u_l, u_c) ) ! In case of round off
+        elseif ( expr1 < -expr2 ) then
+          ! Place extremum at left edge of cell by adjusting right edge value
+          edge_r = u_c + 2.0 * ( u_c - edge_l )
+          edge_r = max( min( edge_r, max(u_r, u_c) ), min(u_r, u_c) ) ! In case of round off
+        endif
+      endif
+      ! This checks that the difference in edge values is representable
+      ! and avoids overshoot problems due to round off.
+      !### The 1.e-60 needs to have units of [A], so this dimensionally inconsistent.
+      if ( abs( edge_r - edge_l )<max(1.e-60,epsilon(u_c)*abs(u_c)) ) then
+        edge_l = u_c
+        edge_r = u_c
+      endif
+    endif
+
+    edge_values(ii,jj,k,1) = edge_l
+    edge_values(ii,jj,k,2) = edge_r
+  enddo ; endif
+
+  ! PCM within boundary cells
+  do concurrent (jj=1:jje, ii=1:iie, do_ij(ii,jj))
+    edge_values(ii,jj,1,1) = u(ii,jj,1) ; edge_values(ii,jj,1,2) = u(ii,jj,1)
+    edge_values(ii,jj,n0(ii,jj),1) = u(ii,jj,n0(ii,jj)) ; edge_values(ii,jj,n0(ii,jj),2) = u(ii,jj,n0(ii,jj))
+  enddo
+
+end subroutine PPM_limiter_standard_block
 
 !> Adjusts edge values using the original monotonicity constraint (Colella & Woodward, JCP 1984)
 !! Based on hybgen_ppm_coefs

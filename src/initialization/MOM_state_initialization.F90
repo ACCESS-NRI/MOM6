@@ -2930,7 +2930,7 @@ subroutine MOM_temp_salt_initialize_from_Z(h, tv, depth_tot, G, GV, US, PF, just
       allocate( dz_interface(isd:ied,jsd:jed,nkd+1), source=0.) ! Need for argument to regridding_main() but is not used
 
       call regridding_preadjust_reqs(regridCS, do_conv_adj, ignore)
-      if (do_conv_adj) call convective_adjustment(G, GV_loc, h1, tv_loc)
+      if (do_conv_adj) call convective_adjustment(regridCS, G, GV_loc, h1, tv_loc)
       ! h is current on the host, but the regridding uses its device copy if it is mapped.
       !$omp target update to(h)
       call regridding_main( remapCS, regridCS, G, GV_loc, US, h1, tv_loc, h, dz_interface, &
