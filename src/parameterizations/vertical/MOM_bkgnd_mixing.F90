@@ -65,6 +65,8 @@ type, public :: bkgnd_mixing_cs ; private
                                     !! Henyey scaling from the mixing [nondim]
   real    :: Henyey_max_lat         !< A latitude poleward of which the Henyey profile
                                     !! is returned to the minimum diffusivity [degrees_N]
+  real, allocatable, dimension(:,:) :: Kd_sfc_Henyey !< The surface value of the diffusivity with the
+                                    !! Henyey latitudinal scaling [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
   real    :: prandtl_bkgnd          !< Turbulent Prandtl number used to convert
                                     !! vertical background diffusivity into viscosity [nondim]
   real    :: Kd_tanh_lat_scale      !< A nondimensional scaling for the range of
@@ -123,6 +125,11 @@ subroutine bkgnd_mixing_init(Time, G, GV, US, param_file, diag, CS, physical_OBL
   real :: Kd_z                  ! The background diapycnal diffusivity in [Z2 T-1 ~> m2 s-1] for use
                                 ! in setting the default for other diffusivities.
   real :: prandtl_bkgnd_comp    ! Kv/CS%Kd [nondim]. Gets compared with user-specified prandtl_bkgnd.
+  real :: I_x30      !< 2/acos(2) = 1/(sin(30 deg) * acosh(1/sin(30 deg))) [nondim]
+  real :: deg_to_rad !< factor converting degrees to radians [radians degree-1], pi/180.
+  real :: abs_sinlat !< absolute value of sine of latitude [nondim]
+  real :: min_sinlat ! The minimum value of the sine of latitude [nondim]
+  integer :: i, j
 
   ! This include declares and sets the variable "version".
 # include "version_variable.h"
@@ -289,6 +296,19 @@ subroutine bkgnd_mixing_init(Time, G, GV, US, param_file, diag, CS, physical_OBL
                   "A latitude poleward of which the Henyey profile "//&
                   "is returned to the minimum diffusivity", &
                   units="degN", default=95.0)
+
+    ! The surface diffusivity is static, and invcosh is not bitwise identical between CPU and GPU,
+    ! so it is set here on the host.
+    deg_to_rad = atan(1.0)/45.0 ! = PI/180
+    min_sinlat = 1.e-10
+    allocate(CS%Kd_sfc_Henyey(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+    I_x30 = 2.0 / invcosh(CS%N0_2Omega*2.0) ! This is evaluated at 30 deg.
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      abs_sinlat = abs(sin(G%geoLatT(i,j)*deg_to_rad))
+      if (abs(G%geoLatT(i,j))>CS%Henyey_max_lat) abs_sinlat = min_sinlat
+      CS%Kd_sfc_Henyey(i,j) = max(CS%Kd_min, CS%Kd * &
+           ((abs_sinlat * invcosh(CS%N0_2Omega / max(min_sinlat, abs_sinlat))) * I_x30) )
+    enddo ; enddo
   endif
 
   call get_param(param_file, mdl, "KD_TANH_LAT_FN", CS%Kd_tanh_lat_fn, &
@@ -309,6 +329,7 @@ subroutine bkgnd_mixing_init(Time, G, GV, US, param_file, diag, CS, physical_OBL
 !  call closeParameterBlock(param_file)
 
   !$omp target enter data map(to: CS)
+  !$omp target enter data map(to: CS%Kd_sfc_Henyey) if (allocated(CS%Kd_sfc_Henyey))
 
 end subroutine bkgnd_mixing_init
 
@@ -347,20 +368,12 @@ subroutine calculate_bkgnd_mixing(h, tv, N2_lay, Kd_lay, Kd_int, Kv_bkgnd, &
   real, dimension(nii,njj)    :: depth      !< Distance from surface of an interface [H ~> m or kg m-2]
   real :: depth_c    !< depth of the center of a layer [H ~> m or kg m-2]
   real :: I_Hmix     !< inverse of fixed mixed layer thickness [H-1 ~> m-1 or m2 kg-1]
-  real :: I_x30      !< 2/acos(2) = 1/(sin(30 deg) * acosh(1/sin(30 deg))) [nondim]
-  real :: deg_to_rad !< factor converting degrees to radians [radians degree-1], pi/180.
-  real :: abs_sinlat !< absolute value of sine of latitude [nondim]
-  real :: min_sinlat ! The minimum value of the sine of latitude [nondim]
   real :: bckgrnd_vdc_psin !< PSI diffusivity in northern hemisphere [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
   real :: bckgrnd_vdc_psis !< PSI diffusivity in southern hemisphere [H Z T-1 ~> m2 s-1 or kg m-1 s-1]
   integer :: i, j, k, nz, ii, jj, iie, jje
 
   nz = GV%ke
   iie = ieb-isb+1 ; jje = jeb-jsb+1
-
-  ! set some parameters
-  deg_to_rad = atan(1.0)/45.0 ! = PI/180
-  min_sinlat = 1.e-10
 
   !$omp target enter data map(alloc: Kd_sfc, depth)
 
@@ -455,17 +468,10 @@ subroutine calculate_bkgnd_mixing(h, tv, N2_lay, Kd_lay, Kd_int, Kv_bkgnd, &
   else
     ! Set a potentially spatially varying surface value of diffusivity.
     if (CS%Henyey_IGW_background) then
-      I_x30 = 2.0 / invcosh(CS%N0_2Omega*2.0) ! This is evaluated at 30 deg.
-      ! invcosh not bitwise identical between CPU and GPU.
-      ! keep below calculation on CPU for now.
-      do jj=1,jje ; do ii=1,iie
+      do concurrent (jj=1:jje, ii=1:iie) DO_LOCALITY(local(i,j))
         j = jsb+jj-1 ; i = isb+ii-1
-        abs_sinlat = abs(sin(G%geoLatT(i,j)*deg_to_rad))
-        if (abs(G%geoLatT(i,j))>CS%Henyey_max_lat) abs_sinlat = min_sinlat
-        Kd_sfc(ii,jj) = max(CS%Kd_min, CS%Kd * &
-             ((abs_sinlat * invcosh(CS%N0_2Omega / max(min_sinlat, abs_sinlat))) * I_x30) )
-      enddo ; enddo
-      !$omp target update to(Kd_sfc)
+        Kd_sfc(ii,jj) = CS%Kd_sfc_Henyey(i,j)
+      enddo
     elseif (CS%Kd_tanh_lat_fn) then
       ! tanh not bitwise identical between CPU and GPU.
       ! keep below calculation on CPU for now.
@@ -562,6 +568,7 @@ subroutine bkgnd_mixing_end(CS)
                                        !! will be deallocated in this subroutine
 
   if (.not. associated(CS)) return
+  !$omp target exit data map(delete: CS%Kd_sfc_Henyey) if (allocated(CS%Kd_sfc_Henyey))
   !$omp target exit data map(delete: CS)
   deallocate(CS)
 
