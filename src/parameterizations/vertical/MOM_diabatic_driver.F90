@@ -841,6 +841,8 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
   ! KPP, double diffusion and CVMix convection are not ported, so they work on host copies.
   !$omp target update from(tv%T, tv%S, Kd_int, Kd_heat, Kd_salt) &
   !$omp   if(CS%useKPP .or. CS%double_diffuse .or. CS%use_CVMix_conv)
+  !$omp target update from(visc%Kv_shear) &
+  !$omp   if((CS%useKPP .or. CS%use_CVMix_conv) .and. associated(visc%Kv_shear))
 
   ! Set diffusivities for heat and salt separately
   if (CS%useKPP) then
@@ -1068,8 +1070,9 @@ subroutine diabatic_ALE_legacy(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Tim
     if (associated(visc%MLD)) visc%MLD(:,:) = BLD(:,:)
     if (CS%MLD_param_ePBL) visc%h_ML_param = visc%h_ML
     if (associated(visc%sfc_buoy_flx)) visc%sfc_buoy_flx(:,:) = SkinBuoyFlux(:,:)
-    ! set_diffusivity zeroes visc%Kv_shear on the host, so its device copy is stale here.
-    !$omp target update to(Kd_ePBL, visc%Kv_shear)
+    !$omp target update to(Kd_ePBL)
+    ! KPP and CVMix convection change visc%Kv_shear on the host.
+    !$omp target update to(visc%Kv_shear) if(CS%useKPP .or. CS%use_CVMix_conv)
 
     ! Find the vertical distances across layers, which may have been modified by the net surface flux
     call thickness_to_dz(h, tv, dz, G, GV, US, do_offload=.true.)
@@ -1648,6 +1651,7 @@ subroutine diabatic_ALE(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_end, 
   !$omp target exit data map(release: tv%T, tv%S) if (associated(tv%T))
   !$omp target exit data map(release: tv%eqn_of_state, tv) if (associated(tv%eqn_of_state))
   !$omp target exit data map(delete: u_h, v_h) if (CS%use_kappa_shear .or. CS%use_CVMix_shear)
+  !$omp target update from(visc%Kv_shear) if (associated(visc%Kv_shear))
   call cpu_clock_end(id_clock_set_diffusivity)
   if (showCallTree) call callTree_waypoint("done with set_diffusivity (diabatic)")
 
@@ -2445,6 +2449,7 @@ subroutine layered_diabatic(u, v, h, tv, BLD, fluxes, visc, ADp, CDp, dt, Time_e
   !$omp target exit data map(release: tv%eqn_of_state, tv) if (associated(tv%eqn_of_state))
   !$omp target exit data map(delete: u_h, v_h) if (CS%use_kappa_shear .or. CS%use_CVMix_shear)
   !$omp target update from(Kd_lay)
+  !$omp target update from(visc%Kv_shear) if (associated(visc%Kv_shear))
 
   call cpu_clock_end(id_clock_set_diffusivity)
   if (showCallTree) call callTree_waypoint("done with set_diffusivity (diabatic)")
