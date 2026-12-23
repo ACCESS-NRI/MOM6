@@ -547,11 +547,13 @@ function ideal_age_stock(h, stocks, G, GV, CS, names, units, stock_index)
     return
   endif ; endif
 
+  !$omp target enter data map(to: CS%tr)
   do m=1,CS%ntr
     call query_vardesc(CS%tr_desc(m), name=names(m), units=units(m), caller="ideal_age_stock")
     units(m) = trim(units(m))//" kg"
     stocks(m) = global_mass_int_EFP(h, G, GV, CS%tr(:,:,:,m), on_PE_only=.true.)
   enddo
+  !$omp target exit data map(release: CS%tr)
   ideal_age_stock = CS%ntr
 
 end function ideal_age_stock
