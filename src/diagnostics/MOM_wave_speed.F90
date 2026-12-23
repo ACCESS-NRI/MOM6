@@ -224,7 +224,7 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
   endif
 
   !$omp target enter data map(alloc: Hf, Tf, Sf, Rf, pres, T_int, S_int, dRho_dT, dRho_dS)
-  !$omp target enter data map(alloc: dSpV_dT, dSpV_dS, H_top, H_bot, gprime, Igl, Igu)
+  !$omp target enter data map(alloc: dSpV_dT, dSpV_dS, H_top, H_bot, gprime, Igl, Igu, I_beta, yy)
   !$omp target enter data map(alloc: Hc, Tc, Sc, Rc, mode_struct)
   !$omp target enter data map(alloc: htot, kf, nkc)
 
@@ -834,7 +834,7 @@ subroutine wave_speed(h, tv, G, GV, US, cg1, CS, halo_size, use_ebt_mode, mono_N
   enddo ; enddo ! end of the i- and j-block loops
 
   !$omp target exit data map(delete: Hf, Tf, Sf, Rf, pres, T_int, S_int, dRho_dT, dRho_dS)
-  !$omp target exit data map(delete: dSpV_dT, dSpV_dS, H_top, H_bot, gprime, Igl, Igu)
+  !$omp target exit data map(delete: dSpV_dT, dSpV_dS, H_top, H_bot, gprime, Igl, Igu, I_beta, yy)
   !$omp target exit data map(delete: Hc, Tc, Sc, Rc, mode_struct)
   !$omp target exit data map(delete: htot, kf, nkc)
 
