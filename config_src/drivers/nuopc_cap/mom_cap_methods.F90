@@ -23,7 +23,7 @@ use ESMF,                      only: ESMF_TYPEKIND_R8, ESMF_FIELDSTATUS_COMPLETE
 use ESMF,                      only: ESMF_FieldStatus_Flag, ESMF_LOGMSG_ERROR, ESMF_FAILURE, ESMF_MAXSTR
 use ESMF,                      only: operator(/=), operator(==)
 use MOM_ocean_model_nuopc,     only: ocean_public_type, ocean_state_type, get_ocean_mask
-use MOM_surface_forcing_nuopc, only: ice_ocean_boundary_type
+use MOM_surface_forcing_nuopc, only: ice_ocean_boundary_type, update_IOB_on_host
 use MOM_grid,                  only: ocean_grid_type
 use MOM_domains,               only: pass_var
 use mpp_domains_mod,           only: mpp_get_compute_domain
@@ -101,6 +101,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
 
   ! Local Variables
   integer                         :: i, j, ib, ig, jg, n
+  integer                         :: ioff, joff ! The offsets of the local from the global indices
   integer                         :: isc, iec, jsc, jec
   integer                         :: esmf_ind
   integer                         :: nsc ! number of stokes drift components
@@ -129,45 +130,48 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   ! The following are global indices without halos
   call mpp_get_compute_domain(ocean_public%domain, isc, iec, jsc, jec)
 
+  ! The fields of ice_ocean_boundary that are kept on the device are set there, from the import state
+  ! on the host.  Their host copies are made current once they are all set.
+
   !----
   ! surface height pressure
   !----
-  call state_getimport(importState, 'Sa_pslv', isc, iec, jsc, jec, ice_ocean_boundary%p, rc=rc)
+  call state_getimport(importState, 'Sa_pslv', isc, iec, jsc, jec, ice_ocean_boundary%p, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! near-IR, direct shortwave  (W/m2)
   !----
   call state_getimport(importState, 'Foxx_swnet_idr', isc, iec, jsc, jec, &
-       ice_ocean_boundary%sw_flux_nir_dir, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%sw_flux_nir_dir, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! near-IR, diffuse shortwave  (W/m2)
   !----
   call state_getimport(importState, 'Foxx_swnet_idf', isc, iec, jsc, jec, &
-       ice_ocean_boundary%sw_flux_nir_dif, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%sw_flux_nir_dif, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! visible, direct shortwave  (W/m2)
   !----
   call state_getimport(importState, 'Foxx_swnet_vdr', isc, iec, jsc, jec, &
-       ice_ocean_boundary%sw_flux_vis_dir, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%sw_flux_vis_dir, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! visible, diffuse shortwave (W/m2)
   !----
   call state_getimport(importState, 'Foxx_swnet_vdf', isc, iec, jsc, jec, &
-       ice_ocean_boundary%sw_flux_vis_dif, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%sw_flux_vis_dif, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! -------
   ! Net longwave radiation (W/m2)
   ! -------
   call state_getimport(importState, 'Foxx_lwnet', isc, iec, jsc, jec, &
-       ice_ocean_boundary%lw_flux, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%lw_flux, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
@@ -175,54 +179,55 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   allocate (taux(isc:iec,jsc:jec))
   allocate (tauy(isc:iec,jsc:jec))
+  !$omp target enter data map(alloc: taux, tauy)
 
   call state_getimport(importState, 'Foxx_taux', isc, iec, jsc, jec, taux, &
-       areacor=med2mod_areacor, rc=rc)
+       areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
   call state_getimport(importState, 'Foxx_tauy', isc, iec, jsc, jec, tauy, &
-       areacor=med2mod_areacor, rc=rc)
+       areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! rotate taux and tauy from true zonal/meridional to local coordinates
-  do j = jsc, jec
-    jg = j + ocean_grid%jsc - jsc
-    do i = isc, iec
-      ig = i + ocean_grid%isc - isc
-      ice_ocean_boundary%u_flux(i,j) = ocean_grid%cos_rot(ig,jg)*taux(i,j) &
-           - ocean_grid%sin_rot(ig,jg)*tauy(i,j)
-      ice_ocean_boundary%v_flux(i,j) = ocean_grid%cos_rot(ig,jg)*tauy(i,j) &
-           + ocean_grid%sin_rot(ig,jg)*taux(i,j)
-    enddo
+  ioff = ocean_grid%isc - isc ; joff = ocean_grid%jsc - jsc
+  do concurrent (j=jsc:jec, i=isc:iec) DO_LOCALITY(local(ig, jg))
+    jg = j + joff
+    ig = i + ioff
+    ice_ocean_boundary%u_flux(i,j) = ocean_grid%cos_rot(ig,jg)*taux(i,j) &
+         - ocean_grid%sin_rot(ig,jg)*tauy(i,j)
+    ice_ocean_boundary%v_flux(i,j) = ocean_grid%cos_rot(ig,jg)*tauy(i,j) &
+         + ocean_grid%sin_rot(ig,jg)*taux(i,j)
   enddo
 
+  !$omp target exit data map(delete: taux, tauy)
   deallocate(taux, tauy)
 
   !----
   ! sensible heat flux (W/m2)
   !----
   call state_getimport(importState, 'Foxx_sen', isc, iec, jsc, jec, &
-       ice_ocean_boundary%t_flux, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%t_flux, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! evaporation flux (W/m2)
   !----
   call state_getimport(importState, 'Foxx_evap', isc, iec, jsc, jec, &
-       ice_ocean_boundary%q_flux, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%q_flux, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! liquid precipitation (rain)
   !----
   call state_getimport(importState, 'Faxa_rain', isc, iec, jsc, jec, &
-       ice_ocean_boundary%lprec, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%lprec, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! frozen precipitation (snow)
   !----
   call state_getimport(importState, 'Faxa_snow', isc, iec, jsc, jec, &
-       ice_ocean_boundary%fprec, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%fprec, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
@@ -232,38 +237,38 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   ! and preset value will be used
 
   ! liquid runoff
-  ice_ocean_boundary%lrunoff (:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%lrunoff, isc, iec, jsc, jec)
   call state_getimport(importState, 'Foxx_rofl',  &
-       isc, iec, jsc, jec, ice_ocean_boundary%lrunoff, areacor=med2mod_areacor, rc=rc)
+       isc, iec, jsc, jec, ice_ocean_boundary%lrunoff, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! ice runoff
-  ice_ocean_boundary%frunoff (:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%frunoff, isc, iec, jsc, jec)
   call state_getimport(importState, 'Foxx_rofi',  &
-       isc, iec, jsc, jec, ice_ocean_boundary%frunoff, areacor=med2mod_areacor, rc=rc)
+       isc, iec, jsc, jec, ice_ocean_boundary%frunoff, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   ! submarine melt
   if ( associated(ice_ocean_boundary%srunoff) ) then
-    ice_ocean_boundary%srunoff (:,:) = 0._ESMF_KIND_R8
+    call zero_field_on_device(ice_ocean_boundary%srunoff, isc, iec, jsc, jec)
     call state_getimport(importState, 'Foxx_rofs',  &
-         isc, iec, jsc, jec, ice_ocean_boundary%srunoff, areacor=med2mod_areacor, rc=rc)
+         isc, iec, jsc, jec, ice_ocean_boundary%srunoff, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
   ! liquid glc runoff
   if ( associated(ice_ocean_boundary%lrunoff_glc) ) then
-    ice_ocean_boundary%lrunoff_glc (:,:) = 0._ESMF_KIND_R8
+    call zero_field_on_device(ice_ocean_boundary%lrunoff_glc, isc, iec, jsc, jec)
     call state_getimport(importState, 'Forr_rofl_glc',  &
-         isc, iec, jsc, jec, ice_ocean_boundary%lrunoff_glc, areacor=med2mod_areacor, rc=rc)
+         isc, iec, jsc, jec, ice_ocean_boundary%lrunoff_glc, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
   ! frozen glc runoff
   if ( associated(ice_ocean_boundary%frunoff_glc) ) then
-    ice_ocean_boundary%frunoff_glc (:,:) = 0._ESMF_KIND_R8
+    call zero_field_on_device(ice_ocean_boundary%frunoff_glc, isc, iec, jsc, jec)
     call state_getimport(importState, 'Forr_rofi_glc',  &
-         isc, iec, jsc, jec, ice_ocean_boundary%frunoff_glc, areacor=med2mod_areacor, rc=rc)
+         isc, iec, jsc, jec, ice_ocean_boundary%frunoff_glc, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -276,7 +281,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hrain) ) then
     call state_getimport(importState, 'Foxx_hrain', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hrain, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hrain, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -285,7 +290,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hsnow) ) then
     call state_getimport(importState, 'Foxx_hsnow', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hsnow, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hsnow, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -294,7 +299,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hrofl) ) then
     call state_getimport(importState, 'Foxx_hrofl', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hrofl, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hrofl, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -303,7 +308,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hrofi) ) then
     call state_getimport(importState, 'Foxx_hrofi', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hrofi, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hrofi, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -312,7 +317,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hrofl_glc) ) then
     call state_getimport(importState, 'Foxx_hrofl_glc', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hrofl_glc, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hrofl_glc, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -321,7 +326,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hrofi_glc) ) then
     call state_getimport(importState, 'Foxx_hrofi_glc', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hrofi_glc, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hrofi_glc, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
   !----
@@ -329,7 +334,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hevap) ) then
     call state_getimport(importState, 'Foxx_hevap', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hevap, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hevap, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -338,7 +343,7 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   if ( associated(ice_ocean_boundary%hcond) ) then
     call state_getimport(importState, 'Foxx_hcond', isc, iec, jsc, jec, &
-         ice_ocean_boundary%hcond, areacor=med2mod_areacor, rc=rc)
+         ice_ocean_boundary%hcond, areacor=med2mod_areacor, do_offload=.true., rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
   endif
 
@@ -498,25 +503,25 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   ! salt flux from ice
   !----
-  ice_ocean_boundary%salt_flux(:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%salt_flux, isc, iec, jsc, jec)
   call state_getimport(importState, 'Fioi_salt', isc, iec, jsc, jec, &
-       ice_ocean_boundary%salt_flux, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%salt_flux, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! snow&ice melt heat flux  (W/m^2)
   !----
-  ice_ocean_boundary%seaice_melt_heat(:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%seaice_melt_heat, isc, iec, jsc, jec)
   call state_getimport(importState, 'Fioi_melth', isc, iec, jsc, jec, &
-       ice_ocean_boundary%seaice_melt_heat, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%seaice_melt_heat, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! snow&ice melt water flux  (W/m^2)
   !----
-  ice_ocean_boundary%seaice_melt(:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%seaice_melt, isc, iec, jsc, jec)
   call state_getimport(importState, 'Fioi_meltw', isc, iec, jsc, jec, &
-       ice_ocean_boundary%seaice_melt, areacor=med2mod_areacor, rc=rc)
+       ice_ocean_boundary%seaice_melt, areacor=med2mod_areacor, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
@@ -524,25 +529,25 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   ! Note - preset values to 0, if field does not exist in importState, then will simply return
   ! and preset value will be used
-  ice_ocean_boundary%mi(:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%mi, isc, iec, jsc, jec)
   call state_getimport(importState, 'mass_of_overlying_ice', isc, iec, jsc, jec, &
-       ice_ocean_boundary%mi,rc=rc)
+       ice_ocean_boundary%mi, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! sea-ice fraction
   !----
-  ice_ocean_boundary%ice_fraction(:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%ice_fraction, isc, iec, jsc, jec)
   call state_getimport(importState, 'Si_ifrac', isc, iec, jsc, jec, &
-       ice_ocean_boundary%ice_fraction, rc=rc)
+       ice_ocean_boundary%ice_fraction, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
   ! 10m wind squared
   !----
-  ice_ocean_boundary%u10_sqr(:,:) = 0._ESMF_KIND_R8
+  call zero_field_on_device(ice_ocean_boundary%u10_sqr, isc, iec, jsc, jec)
   call state_getimport(importState, 'So_duu10n', isc, iec, jsc, jec, &
-       ice_ocean_boundary%u10_sqr, rc=rc)
+       ice_ocean_boundary%u10_sqr, do_offload=.true., rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   !----
@@ -601,6 +606,9 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
       enddo
       deallocate(stkx,stky)
   endif
+
+  ! The rest of this routine, and other code of the cap, uses these fields on the host.
+  call update_IOB_on_host(ice_ocean_boundary)
 
   !---
   ! Tracer flux fields for FMS coupler_bc_type structures
@@ -661,6 +669,22 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   endif
 
 end subroutine mom_import
+
+!> Set a field that is present on the device to zero there.
+subroutine zero_field_on_device(field, isc, iec, jsc, jec)
+  integer,             intent(in)    :: isc !< The start i-index of the field
+  integer,             intent(in)    :: iec !< The end i-index of the field
+  integer,             intent(in)    :: jsc !< The start j-index of the field
+  integer,             intent(in)    :: jec !< The end j-index of the field
+  real(ESMF_KIND_R8),  intent(inout) :: field(isc:iec,jsc:jec) !< The field to set to zero
+
+  integer :: i, j
+
+  do concurrent (j=jsc:jec, i=isc:iec)
+    field(i,j) = 0._ESMF_KIND_R8
+  enddo
+
+end subroutine zero_field_on_device
 
 !> Maps outgoing ocean data to ESMF State
 subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc)
@@ -984,7 +1008,7 @@ end subroutine State_GetFldPtr_2d
 
 !> Map 2d import state field to output array
 subroutine State_GetImport_2d(state, fldname, isc, iec, jsc, jec, output, do_sum, areacor, esmf_ind, &
-                              found, rc)
+                              found, do_offload, rc)
   type(ESMF_State)    , intent(in)    :: state   !< ESMF state
   character(len=*)    , intent(in)    :: fldname !< Field name
   integer             , intent(in)    :: isc     !< The start i-index of cell centers within
@@ -1002,13 +1026,19 @@ subroutine State_GetImport_2d(state, fldname, isc, iec, jsc, jec, output, do_sum
   integer,             optional, intent(in) :: esmf_ind
   logical,             optional, intent(out) :: found !< True if the field is in the import state.
                                                  !! If it is not, output is left unchanged.
+  logical,             optional, intent(in)  :: do_offload !< If true, output is present on the device and
+                                                 !! is set there, as must be areacor if it is present.  The
+                                                 !! caller must copy output to the host as needed.  This can
+                                                 !! not be used with esmf_ind.  The default is false.
   integer             , intent(out)   :: rc      !< Return code
 
   ! local variables
   type(ESMF_StateItem_Flag)     :: itemFlag
   integer                       :: n, i, j, i1, j1
+  integer                       :: ni ! The number of points in the i-direction
   integer                       :: lbnd1,lbnd2
   logical                       :: do_sum_loc
+  logical                       :: use_device ! If true, output is set on the device
   real(ESMF_KIND_R8), pointer   :: dataPtr1d(:)
   real(ESMF_KIND_R8), pointer   :: dataPtr2d(:,:)
   character(len=*)  , parameter :: subname='(MOM_cap_methods:state_getimport_2d)'
@@ -1020,6 +1050,9 @@ subroutine State_GetImport_2d(state, fldname, isc, iec, jsc, jec, output, do_sum
   else
      do_sum_loc = .false.
   endif
+  use_device = .false. ; if (present(do_offload)) use_device = do_offload
+  if (use_device .and. present(esmf_ind)) &
+    call MOM_error(FATAL, subname//": do_offload can not be used with esmf_ind.")
 
   call ESMF_StateGet(State, trim(fldname), itemFlag, rc=rc)
   if (present(found)) found = (itemFlag /= ESMF_STATEITEM_NOTFOUND)
@@ -1037,25 +1070,30 @@ subroutine State_GetImport_2d(state, fldname, isc, iec, jsc, jec, output, do_sum
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
       ! determine output array and apply area correction if present
-      n = 0
-      do j = jsc,jec
-        do i = isc,iec
-          n = n + 1
+      ni = iec - isc + 1
+      !$omp target enter data map(to: dataPtr1d) if(use_device)
+      if (present(areacor)) then
+        !$omp target teams distribute parallel do collapse(2) private(n) if(target: use_device)
+        do j = jsc,jec ; do i = isc,iec
+          n = (j-jsc)*ni + (i-isc) + 1
           if (do_sum_loc) then
-            if (present(areacor)) then
-              output(i,j)  = output(i,j) + dataPtr1d(n) * areacor(n)
-            else
-              output(i,j)  = output(i,j) + dataPtr1d(n)
-            endif
+            output(i,j)  = output(i,j) + dataPtr1d(n) * areacor(n)
           else
-            if (present(areacor)) then
-              output(i,j)  = dataPtr1d(n) * areacor(n)
-            else
-              output(i,j)  = dataPtr1d(n)
-            endif
+            output(i,j)  = dataPtr1d(n) * areacor(n)
           endif
-        enddo
-      enddo
+        enddo ; enddo
+      else
+        !$omp target teams distribute parallel do collapse(2) private(n) if(target: use_device)
+        do j = jsc,jec ; do i = isc,iec
+          n = (j-jsc)*ni + (i-isc) + 1
+          if (do_sum_loc) then
+            output(i,j)  = output(i,j) + dataPtr1d(n)
+          else
+            output(i,j)  = dataPtr1d(n)
+          endif
+        enddo ; enddo
+      endif
+      !$omp target exit data map(release: dataPtr1d) if(use_device)
 
     elseif (geomtype == ESMF_GEOMTYPE_GRID) then
 
@@ -1065,17 +1103,18 @@ subroutine State_GetImport_2d(state, fldname, isc, iec, jsc, jec, output, do_sum
       lbnd1 = lbound(dataPtr2d,1)
       lbnd2 = lbound(dataPtr2d,2)
 
-      do j = jsc, jec
+      !$omp target enter data map(to: dataPtr2d) if(use_device)
+      !$omp target teams distribute parallel do collapse(2) private(i1, j1) if(target: use_device)
+      do j = jsc, jec ; do i = isc, iec
         j1 = j + lbnd2 - jsc
-        do i = isc, iec
-          i1 = i + lbnd1 - isc
-          if (do_sum_loc) then
-            output(i,j) = output(i,j) + dataPtr2d(i1,j1)
-          else
-            output(i,j) = dataPtr2d(i1,j1)
-          endif
-        enddo
-      enddo
+        i1 = i + lbnd1 - isc
+        if (do_sum_loc) then
+          output(i,j) = output(i,j) + dataPtr2d(i1,j1)
+        else
+          output(i,j) = dataPtr2d(i1,j1)
+        endif
+      enddo ; enddo
+      !$omp target exit data map(release: dataPtr2d) if(use_device)
 
     endif
 

@@ -29,6 +29,7 @@ use MOM_ocean_model_nuopc,    only: ice_ocean_boundary_type
 use MOM_ocean_model_nuopc,    only: ocean_model_restart, ocean_public_type, ocean_state_type
 use MOM_ocean_model_nuopc,    only: ocean_model_init_sfc
 use MOM_ocean_model_nuopc,    only: ocean_model_init, update_ocean_model, ocean_model_end
+use MOM_ocean_model_nuopc,    only: map_ocean_import_to_device
 use MOM_ocean_model_nuopc,    only: get_ocean_grid, get_eps_omesh, query_ocean_state
 use MOM_ocean_model_nuopc,    only: stoch_restart_needed
 use MOM_ocean_model_nuopc,    only: get_ocean_mask
@@ -1417,6 +1418,8 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
             min_areacor_glob(2), max_areacor_glob(2), 'MOM6'
     endif
 #endif
+    ! The import and export fields are corrected on the device.
+    !$omp target enter data map(to: mod2med_areacor, med2mod_areacor)
 
     deallocate(ownedElemCoords)
     deallocate(lonMesh , lon )
@@ -1970,6 +1973,7 @@ subroutine ModelAdvance(gcomp, rc)
                                      Time_import)
     endif
 
+    call map_ocean_import_to_device(Ice_ocean_boundary, ocean_state)
     call mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,  &
                     set_missing_stks_to_zero, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -1984,6 +1988,8 @@ subroutine ModelAdvance(gcomp, rc)
     if (use_cdeps_inline) then
       call mom_inline_run(clock, ocean_public, ocean_grid, ice_ocean_boundary, dbug, rc=rc)
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
+      ! This sets the liquid runoff on the host.
+      !$omp target update to(Ice_ocean_boundary%lrunoff)
     endif
 
     !---------------
@@ -2413,6 +2419,7 @@ subroutine ocean_model_finalize(gcomp, rc)
 
   call ocean_model_end(ocean_public, ocean_State, Time, write_restart=write_restart, &
                        Ice_ocean_boundary=Ice_ocean_boundary)
+  !$omp target exit data map(delete: mod2med_areacor, med2mod_areacor) if(allocated(mod2med_areacor))
 
   call field_manager_end()
 

@@ -71,7 +71,7 @@ use MOM_surface_forcing_nuopc, only : surface_forcing_init, convert_IOB_to_fluxe
 use MOM_surface_forcing_nuopc, only : convert_IOB_to_forces, ice_ocn_bnd_type_chksum
 use MOM_surface_forcing_nuopc, only : ice_ocean_boundary_type, surface_forcing_CS
 use MOM_surface_forcing_nuopc, only : forcing_save_restart
-use MOM_surface_forcing_nuopc, only : update_IOB_on_device, unmap_IOB_from_device
+use MOM_surface_forcing_nuopc, only : map_IOB_to_device, unmap_IOB_from_device
 use MOM_surface_forcing_nuopc, only : unmap_cap_forces_from_device, unmap_cap_fluxes_from_device
 use MOM_surface_forcing_nuopc, only : unmap_forcing_CS_from_device
 use MOM_surface_forcing_nuopc, only : begin_cap_forcing_on_device, end_cap_forcing_on_device
@@ -86,6 +86,7 @@ use MOM_generic_tracer,      only : MOM_generic_tracer_fluxes_accumulate
 implicit none ; private
 
 public ocean_model_init, ocean_model_end, update_ocean_model
+public map_ocean_import_to_device
 public ocean_model_save_restart, Ocean_stock_pe
 public ice_ocean_boundary_type
 public ocean_model_init_sfc, coupler_bcs_setup
@@ -525,6 +526,18 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, input_restart_fil
   call callTree_leave("ocean_model_init(")
 end subroutine ocean_model_init
 
+!> Map the arrays of Ice_ocean_boundary that the device code uses to the device, where they stay until
+!! ocean_model_end.  This must be called before mom_import sets them there and before
+!! update_ocean_model.  Code that changes these arrays on the host after mom_import must copy them
+!! to the device.
+subroutine map_ocean_import_to_device(Ice_ocean_boundary, OS)
+  type(ice_ocean_boundary_type), intent(in) :: Ice_ocean_boundary !< The ice-ocean boundary forcing
+  type(ocean_state_type),        pointer    :: OS !< The structure with the complete ocean state
+
+  call map_IOB_to_device(Ice_ocean_boundary, OS%forcing_CSp)
+
+end subroutine map_ocean_import_to_device
+
 !> update_ocean_model uses the forcing in Ice_ocean_boundary to advance the
 !! ocean model's state from the input value of Ocean_state (which must be for
 !! time time_start_update) for a time interval of Ocean_coupling_time_step,
@@ -606,9 +619,6 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
 
   ! Translate Ice_ocean_boundary into fluxes.
   call get_domain_extent(Ocean_sfc%Domain, index_bnds(1), index_bnds(2), index_bnds(3), index_bnds(4))
-
-  ! The ice-ocean boundary fields were just set on the host (by mom_import).
-  call update_IOB_on_device(Ice_ocean_boundary, OS%forcing_CSp)
 
   weight = 1.0
 

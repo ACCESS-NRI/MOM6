@@ -54,7 +54,7 @@ public convert_IOB_to_forces
 public surface_forcing_init
 public forcing_save_restart
 public ice_ocn_bnd_type_chksum
-public update_IOB_on_device, unmap_IOB_from_device
+public map_IOB_to_device, update_IOB_on_host, unmap_IOB_from_device
 public unmap_cap_forces_from_device
 public unmap_forcing_CS_from_device
 public begin_cap_forcing_on_device, end_cap_forcing_on_device
@@ -174,7 +174,7 @@ type, public :: surface_forcing_CS ; private
 
   type(marbl_forcing_CS), pointer :: marbl_forcing_CSp => NULL() !< parameters for getting MARBL forcing
 
-  logical :: IOB_on_device = .false. !< True once update_IOB_on_device has mapped the arrays of the
+  logical :: IOB_on_device = .false. !< True once map_IOB_to_device has mapped the arrays of the
                                      !! ice-ocean boundary type to the device.
 end type surface_forcing_CS
 
@@ -1787,87 +1787,95 @@ subroutine surface_forcing_end(CS, fluxes)
 
 end subroutine surface_forcing_end
 
-!> Copy to the device the arrays of the ice-ocean boundary type that the device code of
-!! convert_IOB_to_forces and convert_IOB_to_fluxes reads.  The first call maps them, and they
-!! stay mapped until unmap_IOB_from_device is called.
-subroutine update_IOB_on_device(IOB, CS)
+!> Map to the device, with their host values, the arrays of the ice-ocean boundary type that
+!! mom_import sets there and convert_IOB_to_forces and convert_IOB_to_fluxes read.  They stay mapped
+!! until unmap_IOB_from_device is called, and later calls do nothing.
+subroutine map_IOB_to_device(IOB, CS)
   type(ice_ocean_boundary_type), intent(in) :: IOB !< The ice-ocean boundary type
   type(surface_forcing_CS),      pointer    :: CS  !< The control structure of this module
 
-  if (.not.CS%IOB_on_device) then
-    !$omp target enter data map(to: IOB)
-    !$omp target enter data map(to: IOB%u_flux) if(associated(IOB%u_flux))
-    !$omp target enter data map(to: IOB%v_flux) if(associated(IOB%v_flux))
-    !$omp target enter data map(to: IOB%p) if(associated(IOB%p))
-    !$omp target enter data map(to: IOB%lprec) if(associated(IOB%lprec))
-    !$omp target enter data map(to: IOB%fprec) if(associated(IOB%fprec))
-    !$omp target enter data map(to: IOB%q_flux) if(associated(IOB%q_flux))
-    !$omp target enter data map(to: IOB%lrunoff) if(associated(IOB%lrunoff))
-    !$omp target enter data map(to: IOB%frunoff) if(associated(IOB%frunoff))
-    !$omp target enter data map(to: IOB%srunoff) if(associated(IOB%srunoff))
-    !$omp target enter data map(to: IOB%lrunoff_glc) if(associated(IOB%lrunoff_glc))
-    !$omp target enter data map(to: IOB%frunoff_glc) if(associated(IOB%frunoff_glc))
-    !$omp target enter data map(to: IOB%lw_flux) if(associated(IOB%lw_flux))
-    !$omp target enter data map(to: IOB%t_flux) if(associated(IOB%t_flux))
-    !$omp target enter data map(to: IOB%seaice_melt_heat) if(associated(IOB%seaice_melt_heat))
-    !$omp target enter data map(to: IOB%seaice_melt) if(associated(IOB%seaice_melt))
-    !$omp target enter data map(to: IOB%sw_flux_vis_dir) if(associated(IOB%sw_flux_vis_dir))
-    !$omp target enter data map(to: IOB%sw_flux_vis_dif) if(associated(IOB%sw_flux_vis_dif))
-    !$omp target enter data map(to: IOB%sw_flux_nir_dir) if(associated(IOB%sw_flux_nir_dir))
-    !$omp target enter data map(to: IOB%sw_flux_nir_dif) if(associated(IOB%sw_flux_nir_dif))
-    !$omp target enter data map(to: IOB%hrofl) if(associated(IOB%hrofl))
-    !$omp target enter data map(to: IOB%hrofi) if(associated(IOB%hrofi))
-    !$omp target enter data map(to: IOB%hrain) if(associated(IOB%hrain))
-    !$omp target enter data map(to: IOB%hsnow) if(associated(IOB%hsnow))
-    !$omp target enter data map(to: IOB%hevap) if(associated(IOB%hevap))
-    !$omp target enter data map(to: IOB%hcond) if(associated(IOB%hcond))
-    !$omp target enter data map(to: IOB%hrofl_glc) if(associated(IOB%hrofl_glc))
-    !$omp target enter data map(to: IOB%hrofi_glc) if(associated(IOB%hrofi_glc))
-    !$omp target enter data map(to: IOB%ice_fraction) if(associated(IOB%ice_fraction))
-    !$omp target enter data map(to: IOB%u10_sqr) if(associated(IOB%u10_sqr))
-    !$omp target enter data map(to: IOB%salt_flux) if(associated(IOB%salt_flux))
-    CS%IOB_on_device = .true.
-  else
-    !$omp target update to(IOB%u_flux) if(associated(IOB%u_flux))
-    !$omp target update to(IOB%v_flux) if(associated(IOB%v_flux))
-    !$omp target update to(IOB%p) if(associated(IOB%p))
-    !$omp target update to(IOB%lprec) if(associated(IOB%lprec))
-    !$omp target update to(IOB%fprec) if(associated(IOB%fprec))
-    !$omp target update to(IOB%q_flux) if(associated(IOB%q_flux))
-    !$omp target update to(IOB%lrunoff) if(associated(IOB%lrunoff))
-    !$omp target update to(IOB%frunoff) if(associated(IOB%frunoff))
-    !$omp target update to(IOB%srunoff) if(associated(IOB%srunoff))
-    !$omp target update to(IOB%lrunoff_glc) if(associated(IOB%lrunoff_glc))
-    !$omp target update to(IOB%frunoff_glc) if(associated(IOB%frunoff_glc))
-    !$omp target update to(IOB%lw_flux) if(associated(IOB%lw_flux))
-    !$omp target update to(IOB%t_flux) if(associated(IOB%t_flux))
-    !$omp target update to(IOB%seaice_melt_heat) if(associated(IOB%seaice_melt_heat))
-    !$omp target update to(IOB%seaice_melt) if(associated(IOB%seaice_melt))
-    !$omp target update to(IOB%sw_flux_vis_dir) if(associated(IOB%sw_flux_vis_dir))
-    !$omp target update to(IOB%sw_flux_vis_dif) if(associated(IOB%sw_flux_vis_dif))
-    !$omp target update to(IOB%sw_flux_nir_dir) if(associated(IOB%sw_flux_nir_dir))
-    !$omp target update to(IOB%sw_flux_nir_dif) if(associated(IOB%sw_flux_nir_dif))
-    !$omp target update to(IOB%hrofl) if(associated(IOB%hrofl))
-    !$omp target update to(IOB%hrofi) if(associated(IOB%hrofi))
-    !$omp target update to(IOB%hrain) if(associated(IOB%hrain))
-    !$omp target update to(IOB%hsnow) if(associated(IOB%hsnow))
-    !$omp target update to(IOB%hevap) if(associated(IOB%hevap))
-    !$omp target update to(IOB%hcond) if(associated(IOB%hcond))
-    !$omp target update to(IOB%hrofl_glc) if(associated(IOB%hrofl_glc))
-    !$omp target update to(IOB%hrofi_glc) if(associated(IOB%hrofi_glc))
-    !$omp target update to(IOB%ice_fraction) if(associated(IOB%ice_fraction))
-    !$omp target update to(IOB%u10_sqr) if(associated(IOB%u10_sqr))
-    !$omp target update to(IOB%salt_flux) if(associated(IOB%salt_flux))
-  endif
+  if (CS%IOB_on_device) return
+  !$omp target enter data map(to: IOB)
+  !$omp target enter data map(to: IOB%u_flux) if(associated(IOB%u_flux))
+  !$omp target enter data map(to: IOB%v_flux) if(associated(IOB%v_flux))
+  !$omp target enter data map(to: IOB%p) if(associated(IOB%p))
+  !$omp target enter data map(to: IOB%lprec) if(associated(IOB%lprec))
+  !$omp target enter data map(to: IOB%fprec) if(associated(IOB%fprec))
+  !$omp target enter data map(to: IOB%q_flux) if(associated(IOB%q_flux))
+  !$omp target enter data map(to: IOB%lrunoff) if(associated(IOB%lrunoff))
+  !$omp target enter data map(to: IOB%frunoff) if(associated(IOB%frunoff))
+  !$omp target enter data map(to: IOB%srunoff) if(associated(IOB%srunoff))
+  !$omp target enter data map(to: IOB%lrunoff_glc) if(associated(IOB%lrunoff_glc))
+  !$omp target enter data map(to: IOB%frunoff_glc) if(associated(IOB%frunoff_glc))
+  !$omp target enter data map(to: IOB%lw_flux) if(associated(IOB%lw_flux))
+  !$omp target enter data map(to: IOB%t_flux) if(associated(IOB%t_flux))
+  !$omp target enter data map(to: IOB%seaice_melt_heat) if(associated(IOB%seaice_melt_heat))
+  !$omp target enter data map(to: IOB%seaice_melt) if(associated(IOB%seaice_melt))
+  !$omp target enter data map(to: IOB%sw_flux_vis_dir) if(associated(IOB%sw_flux_vis_dir))
+  !$omp target enter data map(to: IOB%sw_flux_vis_dif) if(associated(IOB%sw_flux_vis_dif))
+  !$omp target enter data map(to: IOB%sw_flux_nir_dir) if(associated(IOB%sw_flux_nir_dir))
+  !$omp target enter data map(to: IOB%sw_flux_nir_dif) if(associated(IOB%sw_flux_nir_dif))
+  !$omp target enter data map(to: IOB%hrofl) if(associated(IOB%hrofl))
+  !$omp target enter data map(to: IOB%hrofi) if(associated(IOB%hrofi))
+  !$omp target enter data map(to: IOB%hrain) if(associated(IOB%hrain))
+  !$omp target enter data map(to: IOB%hsnow) if(associated(IOB%hsnow))
+  !$omp target enter data map(to: IOB%hevap) if(associated(IOB%hevap))
+  !$omp target enter data map(to: IOB%hcond) if(associated(IOB%hcond))
+  !$omp target enter data map(to: IOB%hrofl_glc) if(associated(IOB%hrofl_glc))
+  !$omp target enter data map(to: IOB%hrofi_glc) if(associated(IOB%hrofi_glc))
+  !$omp target enter data map(to: IOB%ice_fraction) if(associated(IOB%ice_fraction))
+  !$omp target enter data map(to: IOB%u10_sqr) if(associated(IOB%u10_sqr))
+  !$omp target enter data map(to: IOB%salt_flux) if(associated(IOB%salt_flux))
+  !$omp target enter data map(to: IOB%mi) if(associated(IOB%mi))
+  CS%IOB_on_device = .true.
 
-end subroutine update_IOB_on_device
+end subroutine map_IOB_to_device
 
-!> Unmap the arrays of the ice-ocean boundary type that update_IOB_on_device mapped.
+!> Copy to the host the arrays of the ice-ocean boundary type that map_IOB_to_device mapped.
+subroutine update_IOB_on_host(IOB)
+  type(ice_ocean_boundary_type), intent(in) :: IOB !< The ice-ocean boundary type
+
+  !$omp target update from(IOB%u_flux) if(associated(IOB%u_flux))
+  !$omp target update from(IOB%v_flux) if(associated(IOB%v_flux))
+  !$omp target update from(IOB%p) if(associated(IOB%p))
+  !$omp target update from(IOB%lprec) if(associated(IOB%lprec))
+  !$omp target update from(IOB%fprec) if(associated(IOB%fprec))
+  !$omp target update from(IOB%q_flux) if(associated(IOB%q_flux))
+  !$omp target update from(IOB%lrunoff) if(associated(IOB%lrunoff))
+  !$omp target update from(IOB%frunoff) if(associated(IOB%frunoff))
+  !$omp target update from(IOB%srunoff) if(associated(IOB%srunoff))
+  !$omp target update from(IOB%lrunoff_glc) if(associated(IOB%lrunoff_glc))
+  !$omp target update from(IOB%frunoff_glc) if(associated(IOB%frunoff_glc))
+  !$omp target update from(IOB%lw_flux) if(associated(IOB%lw_flux))
+  !$omp target update from(IOB%t_flux) if(associated(IOB%t_flux))
+  !$omp target update from(IOB%seaice_melt_heat) if(associated(IOB%seaice_melt_heat))
+  !$omp target update from(IOB%seaice_melt) if(associated(IOB%seaice_melt))
+  !$omp target update from(IOB%sw_flux_vis_dir) if(associated(IOB%sw_flux_vis_dir))
+  !$omp target update from(IOB%sw_flux_vis_dif) if(associated(IOB%sw_flux_vis_dif))
+  !$omp target update from(IOB%sw_flux_nir_dir) if(associated(IOB%sw_flux_nir_dir))
+  !$omp target update from(IOB%sw_flux_nir_dif) if(associated(IOB%sw_flux_nir_dif))
+  !$omp target update from(IOB%hrofl) if(associated(IOB%hrofl))
+  !$omp target update from(IOB%hrofi) if(associated(IOB%hrofi))
+  !$omp target update from(IOB%hrain) if(associated(IOB%hrain))
+  !$omp target update from(IOB%hsnow) if(associated(IOB%hsnow))
+  !$omp target update from(IOB%hevap) if(associated(IOB%hevap))
+  !$omp target update from(IOB%hcond) if(associated(IOB%hcond))
+  !$omp target update from(IOB%hrofl_glc) if(associated(IOB%hrofl_glc))
+  !$omp target update from(IOB%hrofi_glc) if(associated(IOB%hrofi_glc))
+  !$omp target update from(IOB%ice_fraction) if(associated(IOB%ice_fraction))
+  !$omp target update from(IOB%u10_sqr) if(associated(IOB%u10_sqr))
+  !$omp target update from(IOB%salt_flux) if(associated(IOB%salt_flux))
+  !$omp target update from(IOB%mi) if(associated(IOB%mi))
+
+end subroutine update_IOB_on_host
+
+!> Unmap the arrays of the ice-ocean boundary type that map_IOB_to_device mapped.
 subroutine unmap_IOB_from_device(IOB, CS)
   type(ice_ocean_boundary_type), intent(in) :: IOB !< The ice-ocean boundary type
   type(surface_forcing_CS),      pointer    :: CS  !< The control structure of this module
 
   if (.not.CS%IOB_on_device) return
+  !$omp target exit data map(release: IOB%mi) if(associated(IOB%mi))
   !$omp target exit data map(release: IOB%salt_flux) if(associated(IOB%salt_flux))
   !$omp target exit data map(release: IOB%u10_sqr) if(associated(IOB%u10_sqr))
   !$omp target exit data map(release: IOB%ice_fraction) if(associated(IOB%ice_fraction))
